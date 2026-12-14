@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -361,11 +361,39 @@ where
     }
 }
 
+/// Stops sending, and lets a stanza being handled finish before the receiving half is dropped,
+/// so an evicted link loses nothing the peer sent before its closing tag. Returns how the
+/// receiving half ended, if it did, and how sending ended, if it did.
+async fn released(
+    mut receiver: Pin<&mut impl Future<Output = DuplexEnd>>,
+    mut sender: Pin<&mut impl Future<Output = SendEnd>>,
+    activity: &Activity,
+) -> (Option<DuplexEnd>, Option<SendEnd>) {
+    activity.stop.request();
+    let mut sent = None;
+    poll_fn(|cx| {
+        if sent.is_none()
+            && let Poll::Ready(end) = sender.as_mut().poll(cx)
+        {
+            sent = Some(end);
+        }
+        if let Poll::Ready(end) = receiver.as_mut().poll(cx) {
+            return Poll::Ready((Some(end), sent.take()));
+        }
+        if sent.is_some() && !activity.receiving.get() {
+            return Poll::Ready((None, sent.take()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 enum FirstEvent {
     Received(DuplexEnd),
     Sent(SendEnd),
     Invalid(StreamClose),
     Shutdown,
+    Evicted,
     Idle,
 }
 
@@ -393,6 +421,10 @@ where
         mut source,
         outbound,
     } = session;
+    let counters = match &source {
+        QueueSource::Owned(queue) => Some(Arc::clone(&queue.counters)),
+        QueueSource::Assigned(..) => None,
+    };
     let activity = Activity {
         at: Cell::new(clock.now()),
         receiving: Cell::new(false),
@@ -426,6 +458,14 @@ where
         )));
         let mut invalid = pin!(parameters.validity.wait());
         let mut shutdown = pin!(shutdown);
+        let mut evicted = pin!(async {
+            match &counters {
+                Some(counters) => {
+                    counters.evicted().await;
+                }
+                None => std::future::pending().await,
+            }
+        });
         let mut deadline = last_activity() + parameters.idle_timeout;
         loop {
             let Some(receiver) = receiving.as_mut().as_pin_mut() else {
@@ -449,7 +489,14 @@ where
                         Either::Right((event, _)) => event,
                     }
                 };
-                match select(shutdown.as_mut(), pin!(authenticated)).await {
+                // An evicted link loses its sender, so eviction is checked before the closed queue reads as a failed transport.
+                let kept = async {
+                    match select(evicted.as_mut(), pin!(authenticated)).await {
+                        Either::Left(_) => FirstEvent::Evicted,
+                        Either::Right((event, _)) => event,
+                    }
+                };
+                match select(shutdown.as_mut(), pin!(kept)).await {
                     Either::Left(_) => FirstEvent::Shutdown,
                     Either::Right((event, _)) => event,
                 }
@@ -468,6 +515,37 @@ where
                     DuplexEnd::new(StreamClose::Shutdown)
                 }
                 FirstEvent::Invalid(reason) => DuplexEnd::new(reason),
+                FirstEvent::Evicted => {
+                    let Some(sender) = sending.as_mut().as_pin_mut() else {
+                        break DuplexEnd::new(StreamClose::InternalError);
+                    };
+                    let Some(receiver) = receiving.as_mut().as_pin_mut() else {
+                        break DuplexEnd::new(StreamClose::InternalError);
+                    };
+                    let (received, sent) = released(receiver, sender, &activity).await;
+                    receiving.as_mut().set(None);
+                    let end = received.unwrap_or_else(|| DuplexEnd::new(StreamClose::Evicted));
+                    match sent {
+                        Some(sent) => {
+                            sending.as_mut().set(None);
+                            break DuplexEnd {
+                                abort: end.abort
+                                    || matches!(sent, SendEnd::Failed { abort: true, .. }),
+                                ..end
+                            };
+                        }
+                        None if end.abort => {
+                            sending.as_mut().set(None);
+                            break end;
+                        }
+                        None => {
+                            let Some(sender) = sending.as_mut().as_pin_mut() else {
+                                break end;
+                            };
+                            break end.finish(&activity.stop, sender).await;
+                        }
+                    }
+                }
                 FirstEvent::Idle => {
                     let now = clock.now();
                     let idle_at = last_activity() + parameters.idle_timeout;
@@ -493,20 +571,8 @@ where
             break end.finish(&activity.stop, sender).await;
         }
     };
-    if let Some(queue) = source.queue_mut()
-        && queue
-            .current
-            .as_ref()
-            .is_some_and(|head| head.reservation.is_none())
-    {
-        if queue
-            .current
-            .as_ref()
-            .is_some_and(|head| !head.write_outcome_recorded)
-        {
-            inner.metrics.dropped(DropReason::ConnectionLost, 1);
-        }
-        queue.current = None;
+    if let Some(queue) = source.queue_mut() {
+        link::discard_started(inner, &mut queue.current);
     }
     end
 }
