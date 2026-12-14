@@ -5,6 +5,7 @@ mod address;
 mod admin;
 mod disco;
 mod form;
+mod invite;
 mod message;
 mod metrics;
 mod operator;
@@ -45,7 +46,8 @@ use crate::{
 use address::{Address, classify};
 use admin::{AdminRequest, MAX_ADMIN_LIST_REPLY_BYTES, admin_envelope_len, page_request};
 use disco::ServiceQuery;
-use message::{CopyRefusal, groupchat_copy};
+use invite::UserMessage;
+use message::{CopyRefusal, check_limits, groupchat_copy};
 use metrics::{MucCollector, MucMetrics, RefusalReason};
 use operator::{operator_destroy, operator_rooms, storage_error};
 use options::{MAX_AFFILIATIONS_PER_ROOM, MucOptions};
@@ -268,11 +270,24 @@ pub(super) fn internal<E>(_: E) -> StanzaErrorCondition {
     StanzaErrorCondition::InternalServerError
 }
 
-/// Whether the stanza may carry a room password, valid or not: a presence with a `<password/>`, or any `muc#owner`
-/// set, since both a form and a destruction can carry one.
+/// Whether the stanza may carry a room password, valid or not: a presence with a `<password/>`, a message whose
+/// `muc#user` element holds one, such as an invitation returned with an error, or any `muc#owner` set, since both a
+/// form and a destruction can carry one.
 fn may_hold_room_secret<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
     match view.stanza_type() {
         StanzaType::Presence(_) => presence::carries_password(view),
+        StanzaType::Message(_) => {
+            for child in view.children()? {
+                let child = child?;
+                if child.name() == "x"
+                    && child.namespace() == USER_NAMESPACE
+                    && child.child("password", USER_NAMESPACE)?.is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         StanzaType::Iq(IqType::Set) => {
             for child in view.children()? {
                 if child?.namespace() == OWNER_NAMESPACE {
@@ -756,7 +771,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 return self.private(view, room, nick, real, id).await;
             }
             (MessageType::Normal, Address::Room(room)) => {
-                return self.voice(view, room, real, id).await;
+                return self.user_message(view, room, real, id).await;
             }
             _ => return Err(StanzaErrorCondition::ServiceUnavailable.into()),
         };
@@ -816,6 +831,46 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             real,
             nick,
             message,
+        };
+        Ok(self.enqueue(room, request, command).await?)
+    }
+
+    /// Queues an invitation request or a decline within the room message limits, and hands any other normal message to
+    /// the room to the voice path.
+    async fn user_message<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        room: &str,
+        real: Arc<str>,
+        id: Option<Box<str>>,
+    ) -> Result<(), RoomRefusal> {
+        let outbound = self.context.outbound;
+        let Some(message) = invite::parse(view, || outbound.arena())? else {
+            return self.voice(view, room, real, id).await;
+        };
+        check_limits(view, self.service.limits.max_message_bytes.get())?;
+        let command = match message {
+            UserMessage::Invite(mut invites) => {
+                for invite in &mut invites {
+                    invite.local = outbound.is_local_host(domain_of(&invite.to));
+                }
+                CommandKind::Invite {
+                    real: Arc::clone(&real),
+                    invites,
+                }
+            }
+            UserMessage::Decline { to, reason } => CommandKind::Decline {
+                real: Arc::clone(&real),
+                to,
+                reason,
+            },
+        };
+        let request = Request {
+            id,
+            kind: RequestKind::Message,
+            nick: None,
+            real,
+            lang: None,
         };
         Ok(self.enqueue(room, request, command).await?)
     }

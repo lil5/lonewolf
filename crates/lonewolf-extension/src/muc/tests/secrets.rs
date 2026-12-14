@@ -10,7 +10,9 @@ use futures_executor::block_on;
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::{Arena, ArenaConfig, Chunk, ChunkAllocator};
 use lonewolf_util::pool::{BUCKET_SIZES, MIN_POOL_SIZE, PoolConfig, PooledChunkAllocator};
-use lonewolf_xmpp::stanza::{IqType, PresenceType, RoutedStanza, StanzaNamespace, StanzaType};
+use lonewolf_xmpp::stanza::{
+    IqType, MessageType, PresenceType, RoutedStanza, StanzaNamespace, StanzaType,
+};
 use parking_lot::Mutex as PlMutex;
 use tempfile::TempDir;
 
@@ -362,4 +364,55 @@ fn joins_that_carry_a_password_leave_no_copy_in_the_pool() {
         );
         assert!(!h.pool.holds(PASSWORD), "{from} to {to} in {namespace:?}");
     }
+}
+
+#[test]
+fn an_invitation_that_carries_the_password_leaves_no_copy_in_the_pool() {
+    let h = PooledHarness::new();
+    protect(&h);
+    let invite = el("x", muc::USER_NAMESPACE).child(
+        el("invite", muc::USER_NAMESPACE)
+            .attr("to", "hecate@localhost")
+            .child(el("reason", muc::USER_NAMESPACE).text("Join the coven")),
+    );
+    h.send(h.stanza(
+        StanzaType::Message(MessageType::Normal),
+        StanzaNamespace::Client,
+        ALICE,
+        ROOM,
+        &[invite],
+    ))
+    .unwrap();
+    let sent = h.sent();
+    assert!(
+        sent.iter()
+            .any(|xml| xml.contains("to=\"hecate@localhost\"") && xml.contains(PASSWORD)),
+        "{sent:?}"
+    );
+    assert!(!h.pool.holds(PASSWORD));
+}
+
+#[test]
+fn an_invitation_returned_with_an_error_leaves_no_copy_in_the_pool() {
+    let h = PooledHarness::new();
+    let returned = [
+        el("x", muc::USER_NAMESPACE)
+            .child(el("invite", muc::USER_NAMESPACE).attr("from", "alice@localhost"))
+            .child(el("password", muc::USER_NAMESPACE).text(PASSWORD)),
+        el("error", "jabber:client")
+            .attr("type", "cancel")
+            .child(el(
+                "service-unavailable",
+                "urn:ietf:params:xml:ns:xmpp-stanzas",
+            )),
+    ];
+    h.send(h.stanza(
+        StanzaType::Message(MessageType::Error),
+        StanzaNamespace::Client,
+        "hecate@localhost",
+        ROOM,
+        &returned,
+    ))
+    .unwrap();
+    assert!(!h.pool.holds(PASSWORD));
 }
