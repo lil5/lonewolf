@@ -83,6 +83,9 @@ pub(in crate::muc) const MAX_DESTROY_REASON_BYTES: usize = 1_024;
 pub(super) const NO_VISIT: u64 = u64::MAX;
 /// The least time between two voice requests that one visit gets forwarded.
 pub(super) const VOICE_REQUEST_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a private message or a replay keeps error replies from ending its recipient's visit, because the server of
+/// a user who blocked the author can send the same error as for a session that is gone.
+pub(super) const BOUNCE_GRACE: Duration = Duration::from_secs(60);
 pub(super) const MAX_OWNERS: usize = 16;
 /// The address and reserved nickname bytes of all owners of one room.
 pub(super) const MAX_OWNER_BYTES: usize = 4_096;
@@ -129,6 +132,8 @@ struct Visit {
     nick: Arc<str>,
     /// When the room last forwarded a voice request of this visit.
     voice_asked: Option<Instant>,
+    /// When the room last sent this visit a private message, a history or a stored subject, whoever wrote it.
+    grace_from: Option<Instant>,
     /// Releases the visitor slot, so every path that removes a visit returns it.
     _hold: VisitorHold,
 }
@@ -318,7 +323,7 @@ pub(super) enum RequestKind {
 }
 
 pub(super) struct Command<A: ChunkAllocator> {
-    /// None only for a command the actor builds itself.
+    /// None only for a command that gets no reply.
     pub(super) request: Option<Request>,
     pub(super) kind: CommandKind<A>,
     /// Set by the registry once the command is queued.
@@ -383,6 +388,10 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     Undeliverable {
         real: Arc<str>,
         visit: u64,
+    },
+    /// A message or presence error whose condition ends the sender's visit.
+    Bounced {
+        real: Arc<str>,
     },
     /// A `muc#admin` set of role items, at least one.
     Roles {
@@ -673,6 +682,7 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. }
+            | CommandKind::Bounced { real }
             | CommandKind::Voice { real, .. }
             | CommandKind::Register { real, .. } => real.len(),
             CommandKind::Wake => 0,
@@ -699,6 +709,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Info { real, .. }
             | Self::Forward { real, .. }
             | Self::Undeliverable { real, .. }
+            | Self::Bounced { real }
             | Self::Roles { real, .. }
             | Self::RoleList { real, .. }
             | Self::Affiliations { real, .. }
@@ -732,9 +743,11 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Decline { .. }
             | Self::Register { .. }
             | Self::RegisterDecision { .. } => Some(Reply::ItemNotFound),
-            Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
-                None
-            }
+            Self::Join { .. }
+            | Self::Leave { .. }
+            | Self::Undeliverable { .. }
+            | Self::Bounced { .. }
+            | Self::Wake => None,
         }
     }
 }
@@ -875,12 +888,14 @@ pub(super) enum Event<A: ChunkAllocator> {
     },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
     /// `destroyed` is set when this leave emptied a locked room, which the leaver is told with the destroy form.
+    /// `failed` is set when a delivery problem ended the visit, which status 333 tells everyone.
     /// `whois` decides whether the leaver sees its own real JID.
     Departed {
         leaver: Occupant,
         status: Option<Arc<str>>,
         notify_leaver: bool,
         destroyed: bool,
+        failed: bool,
         targets: Targets,
         whois: Whois,
     },
@@ -1337,6 +1352,7 @@ impl Room {
                     self.forward(ctx, real, forward, charge, original)
                 }
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
+                CommandKind::Bounced { real } => self.bounced(ctx, &real),
                 CommandKind::Roles { real, items } => self.moderate(ctx, &real, items),
                 CommandKind::RoleList { real, role, page } => {
                     self.role_list(ctx, &real, role, &page)
@@ -1606,15 +1622,24 @@ impl Room {
         ctx.answer(reply)
     }
 
-    /// The history that `real` gets when it joins now, as the join's `request` and the room limit allow.
-    fn recent(
-        &self,
+    /// The history that the visit of `real` gets when it joins now, as the join's `request` and the room limit allow,
+    /// and the stored subject. Starts the grace of the visit when there is either: an error that answers a replay would
+    /// otherwise end every new visit of a user who blocked an author.
+    fn replay(
+        &mut self,
         ctx: &Ctx<'_>,
         real: &str,
         request: &HistoryRequest,
-    ) -> Vec<Arc<HistoryEntry>> {
+    ) -> (Vec<Arc<HistoryEntry>>, Option<Arc<Subject>>) {
         let max = self.config.max_history(ctx.limits.max_history_messages);
-        self.history.select(request, max, ctx.wall, real)
+        let history = self.history.select(request, max, ctx.wall, real);
+        let subject = self.subject.clone();
+        if (!history.is_empty() || subject.is_some())
+            && let Some(visit) = self.visits.get_mut(real)
+        {
+            visit.grace_from = Some(ctx.now);
+        }
+        (history, subject)
     }
 
     /// Adds a visit, which creates the room when it is absent.
@@ -1632,8 +1657,6 @@ impl Room {
         };
         let created = self.phase == Phase::Absent;
         let members = Arc::clone(&self.members);
-        let history = self.recent(&ctx, &real, history);
-        let subject = self.subject.clone();
         let targets = Arc::clone(&self.targets);
         if created {
             self.phase = Phase::Locked;
@@ -1641,6 +1664,7 @@ impl Room {
             self.holder = Holder::of(&real, remote);
         }
         let joiner = self.add_visit(real, nick, presence, visit_hold);
+        let (history, subject) = self.replay(&ctx, &joiner.member.real, history);
         self.metrics.join(JoinOutcome::Admitted);
         let change = if created {
             Change::Created
@@ -1680,14 +1704,14 @@ impl Room {
             (Change::Updated, joiner, Some(Arc::clone(&self.targets)))
         };
         let members = Arc::clone(&self.members);
-        let history = self.recent(&ctx, real, history);
+        let (history, subject) = self.replay(&ctx, real, history);
         ctx.told(
             change,
             Event::Resynced {
                 joiner,
                 members,
                 history,
-                subject: self.subject.clone(),
+                subject,
                 update,
                 whois: self.config.whois,
             },
@@ -1746,13 +1770,12 @@ impl Room {
             visit: number,
         };
         let lapsed = Lapsed::new(Lapse::Withdrawn, self.pending.lock().for_target(number));
-        let (welcome, history, subject) = match join {
+        let (welcome, (history, subject)) = match join {
             Some(request) => (
                 Some(Arc::clone(&self.members)),
-                self.recent(&ctx, real, request),
-                self.subject.clone(),
+                self.replay(&ctx, real, request),
             ),
-            None => (None, Vec::new(), None),
+            None => (None, (Vec::new(), None)),
         };
         ctx.told(
             Change::Renamed,
@@ -1786,6 +1809,7 @@ impl Room {
                 number,
                 nick: Arc::clone(&nick),
                 voice_asked: None,
+                grace_from: None,
                 _hold: hold,
             },
         );
@@ -1920,16 +1944,7 @@ impl Room {
         real: &str,
         status: Option<Arc<str>>,
     ) -> Outcome<A> {
-        let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
-        match self.remove_visit(real) {
-            Some(leaver) => {
-                self.metrics.departed(DepartureReason::Left, 1);
-                let lapsed = self.end_requests(leaver.visit);
-                let event = self.departed(leaver, status, true, destroyed);
-                ctx.told(Change::Left, event).lapsing(lapsed)
-            }
-            None => ctx.quiet(),
-        }
+        self.end_visit(ctx, real, status, DepartureReason::Left)
     }
 
     fn undeliverable<A: ChunkAllocator>(
@@ -1945,16 +1960,50 @@ impl Room {
         {
             return ctx.quiet();
         }
-        let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
-        match self.remove_visit(real) {
-            Some(leaver) => {
-                self.metrics.departed(DepartureReason::Undeliverable, 1);
-                let lapsed = self.end_requests(leaver.visit);
-                let event = self.departed(leaver, None, false, destroyed);
-                ctx.told(Change::Removed, event).lapsing(lapsed)
-            }
-            None => ctx.quiet(),
+        self.end_visit(ctx, real, None, DepartureReason::Undeliverable)
+    }
+
+    fn bounced<A: ChunkAllocator>(&mut self, ctx: Ctx<'_>, real: &str) -> Outcome<A> {
+        let blamed = self.visits.get(real).is_some_and(|visit| {
+            visit
+                .grace_from
+                .is_none_or(|from| ctx.now.saturating_duration_since(from) >= BOUNCE_GRACE)
+        });
+        if !blamed {
+            return ctx.quiet();
         }
+        self.end_visit(ctx, real, None, DepartureReason::ErrorReply)
+    }
+
+    fn end_visit<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        status: Option<Arc<str>>,
+        reason: DepartureReason,
+    ) -> Outcome<A> {
+        let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
+        let Some(leaver) = self.remove_visit(real) else {
+            return ctx.quiet();
+        };
+        self.metrics.departed(reason, 1);
+        let lapsed = self.end_requests(leaver.visit);
+        let failed = reason != DepartureReason::Left;
+        let event = Event::Departed {
+            leaver,
+            status,
+            notify_leaver: reason != DepartureReason::Undeliverable,
+            destroyed,
+            failed,
+            targets: Arc::clone(&self.targets),
+            whois: self.config.whois,
+        };
+        let change = if failed {
+            Change::Removed
+        } else {
+            Change::Left
+        };
+        ctx.told(change, event).lapsing(lapsed)
     }
 
     /// Forgets the requests that an ended visit forwarded and fails those forwarded to it.
@@ -1962,23 +2011,6 @@ impl Room {
         let mut pending = self.pending.lock();
         pending.drop_requester(visit);
         Lapsed::new(Lapse::Withdrawn, pending.for_target(visit))
-    }
-
-    fn departed<A: ChunkAllocator>(
-        &self,
-        leaver: Occupant,
-        status: Option<Arc<str>>,
-        notify_leaver: bool,
-        destroyed: bool,
-    ) -> Event<A> {
-        Event::Departed {
-            leaver,
-            status,
-            notify_leaver,
-            destroyed,
-            targets: Arc::clone(&self.targets),
-            whois: self.config.whois,
-        }
     }
 
     fn owner<A: ChunkAllocator>(
@@ -2289,7 +2321,7 @@ impl Room {
 
     /// Checks occupancy before the nick, so that a sender outside the room cannot learn which nicks exist.
     fn private<A: ChunkAllocator>(
-        &self,
+        &mut self,
         ctx: Ctx<'_>,
         real: &str,
         nick: &str,
@@ -2305,7 +2337,7 @@ impl Room {
         let Some(visit) = self
             .nicks
             .get(nick)
-            .and_then(|holder| self.visits.get(holder))
+            .and_then(|holder| self.visits.get_mut(holder))
         else {
             return ctx.answer(Reply::ItemNotFound);
         };
@@ -2320,6 +2352,7 @@ impl Room {
         else {
             return ctx.quiet();
         };
+        visit.grace_from = Some(ctx.now);
         ctx.told(
             Change::None,
             Event::Private {

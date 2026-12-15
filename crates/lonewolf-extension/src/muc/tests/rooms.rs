@@ -12,7 +12,7 @@ use crate::delivery::HandlerError;
 use crate::muc::ADMIN_NAMESPACE;
 use crate::service::Sent;
 
-const MUC: &str = "http://jabber.org/protocol/muc";
+pub(super) const MUC: &str = "http://jabber.org/protocol/muc";
 const USER: &str = "http://jabber.org/protocol/muc#user";
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
 pub(super) const OWNER: &str = "http://jabber.org/protocol/muc#owner";
@@ -431,7 +431,7 @@ fn presence_of_other_types_is_neither_join_nor_leave() {
                     children.push(el("x", MUC));
                 }
                 if kind == PresenceType::Error {
-                    let condition = el("item-not-found", STANZAS);
+                    let condition = el("not-acceptable", STANZAS);
                     children.push(el("error", CLIENT).attr("type", "cancel").child(condition));
                 }
                 h.send(presence(from, to, "p1", kind, &children)).unwrap();
