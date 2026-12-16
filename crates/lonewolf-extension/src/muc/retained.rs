@@ -7,8 +7,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
-use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{BuildError, Element, StanzaNamespace, StanzaRef};
+use lonewolf_xmpp::parser::{
+    INGRESS_NAMESPACE_BINDINGS, MAX_NAMESPACE_BINDINGS, Parsed, STREAM_HEADER_NAMESPACE_BINDINGS,
+};
+use lonewolf_xmpp::stanza::{BuildError, Element, Stanza, StanzaNamespace, StanzaRef};
 
 use crate::delivery::DeliveryError;
 use crate::detached::{self, EncodeError, Inherited};
@@ -16,11 +18,28 @@ use crate::detached::{self, EncodeError, Inherited};
 /// A stanza element name would parse as a stanza, which a stored document cannot be.
 const RETAINED_NAMESPACE: &str = "urn:lonewolf:muc:retained";
 
+/// Besides what a client may declare, a copy can declare the default namespace three times: on the stanza, on its child
+/// and on a prefixed element inside that child.
+const MAX_COPY_DECLARATIONS: usize =
+    INGRESS_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS + 3;
+
+const _: () = assert!(
+    MAX_COPY_DECLARATIONS + STREAM_HEADER_NAMESPACE_BINDINGS <= MAX_NAMESPACE_BINDINGS,
+    "the next hop must accept every copy"
+);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RetainError {
     TooLarge,
+    TooManyDeclarations,
     BadRequest,
     Internal,
+}
+
+impl From<DeliveryError> for RetainError {
+    fn from(_: DeliveryError) -> Self {
+        Self::Internal
+    }
 }
 
 fn copy_children<A: ChunkAllocator, R: ArenaRead>(
@@ -40,6 +59,34 @@ fn copy_children<A: ChunkAllocator, R: ArenaRead>(
 
 fn internal<E>(_: E) -> RetainError {
     RetainError::Internal
+}
+
+/// Refuses `children` that would make a stanza like `view` exceed a limit once it is written for another server.
+/// Measures the copy rather than the stanza that arrived, because the next hop checks the copy.
+/// What the room adds is left out, because it stands beside `children` and declares one namespace.
+fn check_next_hop<A: ChunkAllocator, R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+    children: &[Element],
+    limit: usize,
+    arena: &mut Arena<A>,
+) -> Result<(), RetainError> {
+    let mut copy = Stanza::builder_in(view.stanza_type(), StanzaNamespace::Client, arena);
+    for child in children {
+        copy = copy.child(*child).map_err(internal)?;
+    }
+    let copy = copy.build().map_err(internal)?;
+    let extent = copy
+        .resolve(&*arena)
+        .map_err(internal)?
+        .written_extent_as(StanzaNamespace::Server, limit)
+        .map_err(internal)?;
+    if extent.len > limit {
+        Err(RetainError::TooLarge)
+    } else if extent.declarations > MAX_COPY_DECLARATIONS {
+        Err(RetainError::TooManyDeclarations)
+    } else {
+        Ok(())
+    }
 }
 
 /// Encodes the top-level children that `keep` accepts by name and namespace, or an empty string when it accepts none.
@@ -64,6 +111,7 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     if children.is_empty() {
         return Ok(Arc::default());
     }
+    check_next_hop(view, &children, limit.get(), build)?;
     let mut wrapper =
         Element::builder_in("retained", RETAINED_NAMESPACE, build).map_err(internal)?;
     for child in children {
@@ -109,31 +157,10 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
-    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
     use lonewolf_xmpp::stanza::RoutedStanza;
 
     use super::retain;
-
-    fn from_stream(namespace: &str, xml: &str) -> RoutedStanza<GlobalChunkAllocator> {
-        futures_executor::block_on(async {
-            let input = format!(
-                "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='{namespace}'>{xml}"
-            );
-            let config = ParserConfig {
-                max_stanza_bytes: NonZeroUsize::new(4_096).unwrap(),
-                arena: ArenaConfig::default(),
-            };
-            let mut parser = XmppParser::new(input.as_bytes(), config, GlobalChunkAllocator);
-            assert!(matches!(
-                parser.next_event().await.unwrap(),
-                Some(StreamEvent::StreamStart { .. })
-            ));
-            let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await.unwrap() else {
-                panic!("expected a stanza");
-            };
-            RoutedStanza::from_parsed(parsed)
-        })
-    }
+    use crate::muc::tests::support::from_stream;
 
     fn retained(stanza: &RoutedStanza<GlobalChunkAllocator>) -> String {
         let view = stanza.resolve().unwrap();

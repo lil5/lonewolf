@@ -139,7 +139,9 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     retained::retain(view, keep, CEILING, build, scratch)
         .await
         .map_err(|error| match error {
-            RetainError::TooLarge => StanzaErrorCondition::NotAcceptable,
+            RetainError::TooLarge | RetainError::TooManyDeclarations => {
+                StanzaErrorCondition::NotAcceptable
+            }
             RetainError::BadRequest => StanzaErrorCondition::BadRequest,
             RetainError::Internal => StanzaErrorCondition::InternalServerError,
         })
