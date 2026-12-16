@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::StreamEvent;
 use lonewolf_xmpp::stanza::StanzaNamespace;
@@ -8,8 +8,9 @@ use lonewolf_xmpp::stream::StreamErrorCondition;
 
 use super::{InboundPeer, IngressContext};
 use crate::router::RoutedStanza;
+use crate::s2s::log_domain;
 use crate::s2s::metrics::{S2sMetrics, StreamClose};
-use crate::stages::ingress::delay;
+use crate::stages::ingress::peer::refusal::{Converted, Refused, convert};
 
 pub(crate) fn violation_close(condition: StreamErrorCondition) -> StreamClose {
     match condition {
@@ -100,79 +101,26 @@ where
                     metrics.bidi_stanza_received(view.kind());
                 }
             }
-            let (stanza, mut arena) = parsed.into_parts();
-            let stanza = stanza
-                .rescope_derive_in(StanzaNamespace::Client, &mut arena)
-                .and_then(|stanza| {
-                    delay::discard_forged(stanza, &mut arena, |domain| {
-                        context.router.serves_domain(domain)
-                    })
-                })
-                .map_err(|_| StreamErrorCondition::InternalServerError)?;
-            deliver(RoutedStanza::from_parts(stanza, arena)).await
+            match convert(parsed, &context.allocator, |domain| {
+                context.router.serves_domain(domain)
+            })? {
+                Converted::Stanza(stanza) => deliver(stanza).await,
+                Converted::Refused(refused) => refuse(&refused, peer, context),
+            }
         }
         StreamEvent::RejectedStanza(parsed) => {
-            let rejected = parsed.value();
-            if rejected.namespace() != StanzaNamespace::Server {
-                return Err(StreamErrorCondition::InvalidNamespace);
-            }
-            if rejected.invalid_from() || rejected.invalid_to() {
-                return Err(StreamErrorCondition::ImproperAddressing);
-            }
+            let refused = Refused::from(parsed);
             validate(
-                rejected.namespace(),
-                rejected
-                    .from(parsed.arena())
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?,
-                rejected
-                    .to(parsed.arena())
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?,
+                refused.namespace(),
+                refused.sender()?,
+                refused.recipient()?,
                 peer,
             )?;
-            metrics.stanza_received(rejected.kind());
+            metrics.stanza_received(refused.kind());
             if count_bidi {
-                metrics.bidi_stanza_received(rejected.kind());
+                metrics.bidi_stanza_received(refused.kind());
             }
-            if rejected.can_reply() {
-                let mut output = Arena::try_new_in(Default::default(), context.allocator.clone())
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
-                let sender = rejected
-                    .from(parsed.arena())
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?
-                    .ok_or(StreamErrorCondition::ImproperAddressing)?
-                    .clone_in(&mut output)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
-                let target = rejected
-                    .to(parsed.arena())
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?
-                    .ok_or(StreamErrorCondition::ImproperAddressing)?
-                    .clone_in(&mut output)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
-                let (rejected, mut arena) = parsed.into_parts();
-                let sender = sender
-                    .resolve(&output)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?
-                    .clone_in(&mut arena)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
-                let target = target
-                    .resolve(&output)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?
-                    .clone_in(&mut arena)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
-                let reply = rejected
-                    .error_in(sender, target, &mut arena)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
-                let reply = reply
-                    .resolve(&arena)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
-                let reply = reply
-                    .rescope_in(StanzaNamespace::Client, &mut output)
-                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
-                let _ = context
-                    .router
-                    .route_remote(RoutedStanza::from_parts(reply, output));
-            }
-            Ok(())
+            refuse(&refused, peer, context)
         }
         StreamEvent::Element(parsed) => {
             let element = parsed
@@ -191,6 +139,24 @@ where
     }
 }
 
+fn refuse<A: ChunkAllocator + Clone + 'static>(
+    refused: &Refused<A>,
+    peer: &InboundPeer,
+    context: &IngressContext<A>,
+) -> Result<(), StreamErrorCondition> {
+    let answered = refused
+        .reply(&context.router, &context.allocator)?
+        .is_some_and(|reply| context.router.route_remote(reply).is_ok());
+    tracing::debug!(
+        remote_domain = %log_domain(&peer.remote),
+        stanza_kind = refused.kind().as_str(),
+        reason = refused.reason().as_str(),
+        answered,
+        "s2s stanza refused"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -198,7 +164,8 @@ mod tests {
 
     use compio::runtime::Runtime;
     use lonewolf_storage::RedbStorage;
-    use lonewolf_util::arena::GlobalChunkAllocator;
+    use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
+    use lonewolf_xmpp::parser::MAX_STANZA_ELEMENTS;
     use lonewolf_xmpp::stanza::CLIENT_NAMESPACE;
     use prometheus_client::registry::Registry;
 
@@ -209,6 +176,7 @@ mod tests {
     use crate::router::{Router, local::LocalRouter};
     use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
     use crate::s2s::stream::{S2sReader, S2sReaderLimits};
+    use crate::stages::ingress::peer::refusal;
     use crate::test_allocator::{FailingOnce, ReservedBytes};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -253,18 +221,23 @@ mod tests {
 
         async fn event(&self, xml: &str) -> TestResult<StreamEvent<A>> {
             let mut reader = S2sReader::new(
-                Cursor::new(format!("{HEADER}{xml}").into_bytes()),
+                Cursor::new(format!("{HEADER}{HEADER}{xml}").into_bytes()),
                 &self.limits,
                 self.context.allocator.clone(),
                 None,
             );
-            assert!(matches!(
-                reader
-                    .next_event()
-                    .await
-                    .map_err(|error| format!("{error:?}"))?,
-                Some(StreamEvent::StreamStart { .. })
-            ));
+            for authenticated in [false, true] {
+                if authenticated {
+                    reader.restart().map_err(|error| format!("{error:?}"))?;
+                }
+                assert!(matches!(
+                    reader
+                        .next_event()
+                        .await
+                        .map_err(|error| format!("{error:?}"))?,
+                    Some(StreamEvent::StreamStart { .. })
+                ));
+            }
             reader
                 .next_event()
                 .await
@@ -528,6 +501,15 @@ mod tests {
         }
 
         async fn refused(&self, xml: &str) -> TestResult<Option<String>> {
+            let (result, reply) = self.process(xml).await?;
+            assert_eq!(result, Ok(()), "{:.120}", xml);
+            Ok(reply)
+        }
+
+        async fn process(
+            &self,
+            xml: &str,
+        ) -> TestResult<(Result<(), StreamErrorCondition>, Option<String>)> {
             let event = self.fixture.event(xml).await?;
             let peer = InboundPeer {
                 local: "example.com".into(),
@@ -547,17 +529,24 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(result, Ok(()), "{:.120}", xml);
             assert!(!delivered, "{:.120}", xml);
-            self.remote
+            let reply = self
+                .remote
                 .receive()?
                 .map(|reply| {
                     let mut xml = String::new();
                     reply.resolve()?.write_xml(&mut xml)?;
-                    Ok(xml)
+                    TestResult::Ok(xml)
                 })
-                .transpose()
+                .transpose()?;
+            Ok((result, reply))
         }
+    }
+
+    fn error(kind: &str, from: &str, content: &str) -> String {
+        format!(
+            "<{kind} xmlns=\"jabber:client\" from=\"{from}\" to=\"u@remote.test/r\" id=\"refused\" type=\"error\" xml:lang=\"es\">{content}</{kind}>"
+        )
     }
 
     const REFUSED_CHILDREN: [&str; 4] = [
@@ -567,11 +556,7 @@ mod tests {
         "<x xmlns='jabber:component:accept'/>",
     ];
 
-    fn bad_request(kind: &str) -> String {
-        format!(
-            "<{kind} xmlns=\"jabber:client\" from=\"v@example.com/desk\" to=\"u@remote.test/r\" id=\"refused\" type=\"error\" xml:lang=\"es\"><error type=\"modify\"><bad-request xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request has an invalid structure or value. Check the request format.</text></error></{kind}>"
-        )
-    }
+    const BAD_REQUEST: &str = "<error type=\"modify\"><bad-request xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request has an invalid structure or value. Check the request format.</text></error>";
 
     #[test]
     fn stanzas_with_children_in_another_stanza_namespace_are_counted_and_refused_without_delivery()
@@ -581,8 +566,8 @@ mod tests {
                 ("message", "", true),
                 ("message", "type='chat'", true),
                 ("message", "type='groupchat'", true),
-                ("presence", "", true),
-                ("presence", "type='subscribe'", true),
+                ("presence", "", false),
+                ("presence", "type='subscribe'", false),
                 ("iq", "type='get'", true),
                 ("iq", "type='set'", true),
                 ("iq", "type='result'", false),
@@ -594,7 +579,11 @@ mod tests {
                             "<{kind} from='u@remote.test/r' to='v@example.com/desk' id='refused' xml:lang='es' {stanza_type}>{child}</{kind}>"
                         ))
                         .await?;
-                    assert_eq!(reply, replies.then(|| bad_request(kind)), "{kind} {stanza_type} {child}");
+                    assert_eq!(
+                        reply,
+                        replies.then(|| error(kind, "v@example.com/desk", BAD_REQUEST)),
+                        "{kind} {stanza_type} {child}"
+                    );
                     let metrics = answering.fixture.render()?;
                     for name in ["stanzas_received", "bidi_stanzas_received"] {
                         let sample = format!("lonewolf_s2s_{name}_total{{kind=\"{kind}\"}} 1");
@@ -619,6 +608,190 @@ mod tests {
                         ))
                         .await?;
                     assert_eq!(reply, None, "{kind} {child}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stanzas_over_a_limit_are_counted_once_and_refused_without_delivery() -> TestResult {
+        Runtime::new()?.block_on(async {
+            for (kind, stanza_type, replies) in refusal::test_support::REFUSED_TYPES {
+                for (excess, attributes, content) in refusal::test_support::excesses() {
+                    let answering = Answering::new()?;
+                    let reply = answering
+                        .refused(&format!(
+                            "<{kind} from='u@remote.test/r' to='v@example.com/desk' id='refused' xml:lang='es' {stanza_type}{attributes}>{content}</{kind}>"
+                        ))
+                        .await?;
+                    assert_eq!(
+                        reply,
+                        replies.then(|| error(kind, "v@example.com/desk", refusal::test_support::POLICY_VIOLATION)),
+                        "{kind} {stanza_type} {excess}"
+                    );
+                    let metrics = answering.fixture.render()?;
+                    for name in ["stanzas_received", "bidi_stanzas_received"] {
+                        let sample = format!("lonewolf_s2s_{name}_total{{kind=\"{kind}\"}} 1");
+                        assert!(metrics.lines().any(|line| line == sample), "{sample}");
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn every_accepted_stanza_leaves_room_for_a_copy_with_an_error() -> TestResult {
+        Runtime::new()?.block_on(async {
+            let fixture = Fixture::new()?;
+            refusal::test_support::assert_accepted_stanzas_can_be_copied(async |content| {
+                let event = fixture
+                    .event(&format!(
+                        "<iq type='get' from='u@peer.test/r' to='v@local.test' id='q'>{content}</iq>"
+                    ))
+                    .await?;
+                let mut copied = None;
+                let result = process(
+                    event,
+                    &peer(),
+                    &fixture.metrics,
+                    &fixture.context,
+                    false,
+                    async |stanza| {
+                        copied = Some(refusal::test_support::copy_with_an_error(&stanza));
+                        Ok(())
+                    },
+                )
+                .await;
+                assert_eq!(result, Ok(()));
+                TestResult::Ok(copied)
+            })
+            .await
+        })
+    }
+
+    #[test]
+    fn a_stanza_is_accepted_up_to_the_element_limit() -> TestResult {
+        Runtime::new()?.block_on(async {
+            let fixture = Fixture::new()?;
+            for (elements, accepted) in [
+                (MAX_STANZA_ELEMENTS, true),
+                (MAX_STANZA_ELEMENTS + 1, false),
+            ] {
+                let event = fixture
+                    .event(&format!(
+                        "<message from='u@peer.test/r' to='v@local.test'>{}</message>",
+                        refusal::test_support::counted(elements, "")
+                    ))
+                    .await?;
+                let mut delivered = false;
+                let result = process(
+                    event,
+                    &peer(),
+                    &fixture.metrics,
+                    &fixture.context,
+                    false,
+                    async |_| {
+                        delivered = true;
+                        Ok(())
+                    },
+                )
+                .await;
+                assert_eq!((result, delivered), (Ok(()), accepted), "{elements}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_invalid_address_ends_the_stream_whatever_the_stanza_is_and_holds() -> TestResult {
+        Runtime::new()?.block_on(async {
+            let answering = Answering::new()?;
+            let contents = refusal::test_support::excesses().into_iter().chain([
+                ("nothing", String::new(), String::new()),
+                ("text", String::new(), "text".to_owned()),
+                (
+                    "foreign child",
+                    String::new(),
+                    REFUSED_CHILDREN[0].to_owned(),
+                ),
+            ]);
+            for (name, attributes, content) in contents {
+                for (kind, stanza_type, _) in refusal::test_support::REFUSED_TYPES {
+                    for (from, to) in [
+                        ("u@remote.test/r", "\u{2665}@example.com"),
+                        ("\u{2665}@remote.test", "v@example.com/desk"),
+                        ("\u{2665}@remote.test", "\u{2665}@example.com"),
+                        ("u@foreign.test/r", "\u{2665}@example.com"),
+                        ("\u{2665}@remote.test", "v@foreign.test"),
+                    ] {
+                        let (result, reply) = answering
+                            .process(&format!(
+                                "<{kind} from='{from}' to='{to}' id='refused' {stanza_type}{attributes}>{content}</{kind}>"
+                            ))
+                            .await?;
+                        assert_eq!(
+                            (result, reply),
+                            (Err(StreamErrorCondition::ImproperAddressing), None),
+                            "{kind} {stanza_type} {name} from {from} to {to}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                !answering
+                    .fixture
+                    .render()?
+                    .contains("stanzas_received_total")
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn address_violations_end_the_stream_before_an_excess_is_refused() -> TestResult {
+        Runtime::new()?.block_on(async {
+            let fixture = Fixture::new()?;
+            for (addresses, expected) in [
+                (
+                    "from='u@foreign.test/r' to='v@local.test'",
+                    StreamErrorCondition::InvalidFrom,
+                ),
+                (
+                    "from='u@peer.test/r' to='v@foreign.test'",
+                    StreamErrorCondition::HostUnknown,
+                ),
+                (
+                    "from='u@peer.test/r'",
+                    StreamErrorCondition::ImproperAddressing,
+                ),
+                (
+                    "to='v@local.test'",
+                    StreamErrorCondition::ImproperAddressing,
+                ),
+                (
+                    "xmlns='jabber:client' from='u@peer.test/r' to='v@local.test'",
+                    StreamErrorCondition::InvalidNamespace,
+                ),
+            ] {
+                for (excess, attributes, content) in refusal::test_support::excesses() {
+                    let event = fixture
+                        .event(&format!(
+                            "<message {addresses}{attributes}>{content}</message>"
+                        ))
+                        .await?;
+                    let result = process(
+                        event,
+                        &peer(),
+                        &fixture.metrics,
+                        &fixture.context,
+                        false,
+                        async |_| Ok(()),
+                    )
+                    .await;
+                    assert_eq!(result, Err(expected), "{addresses} {excess}");
+                    assert!(!fixture.render()?.contains("s2s_stanzas_received_total"));
                 }
             }
             Ok(())

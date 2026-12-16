@@ -621,6 +621,10 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         self.hosts.is_local_host(domain)
     }
 
+    pub(crate) fn default_host(&self) -> &str {
+        self.hosts.default_host_name()
+    }
+
     pub(crate) fn serves_domain(&self, domain: &str) -> bool {
         self.hosts.is_local_host(domain) || self.services.contains_key(domain)
     }
@@ -644,6 +648,12 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
     pub(crate) fn is_component_domain(&self, domain: &str) -> bool {
         self.service(domain)
             .is_some_and(|route| route.component.is_some())
+    }
+
+    /// Reports a service that this server provides itself, unlike a component.
+    pub(crate) fn is_built_in_service(&self, domain: &str) -> bool {
+        self.service(domain)
+            .is_some_and(|route| route.component.is_none())
     }
 
     pub(crate) fn service(&self, domain: &str) -> Option<&ServiceRoute<A>> {
