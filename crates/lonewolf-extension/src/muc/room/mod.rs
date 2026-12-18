@@ -334,16 +334,17 @@ pub(super) enum RequestKind {
 pub(super) struct Command<A: ChunkAllocator> {
     /// None only for a command that gets no reply.
     pub(super) request: Option<Request>,
+    /// The sender's normalized JID, empty without a sender. It is a full JID, except that an IQ other than an owner or
+    /// admin request may come from a bare JID.
+    pub(super) real: Arc<str>,
     pub(super) kind: CommandKind<A>,
     /// Set by the registry once the command is queued.
     pub(super) charge: Option<Charge>,
 }
 
-/// `real` is the sender's normalized full JID.
 pub(super) enum CommandKind<A: ChunkAllocator> {
     /// A presence carrying the `muc` element.
     Join {
-        real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
         /// The sender's domain is not a host this server serves.
@@ -353,29 +354,22 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     },
     /// An available presence without the `muc` element.
     Presence {
-        real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
         /// An occupant may change to `nick`.
         usable: bool,
     },
     Leave {
-        real: Arc<str>,
         status: Option<Arc<str>>,
     },
-    Owner {
-        real: Arc<str>,
-        request: OwnerRequest,
-    },
+    Owner(OwnerRequest),
     Groupchat {
-        real: Arc<str>,
         message: RoutedStanza<A>,
         /// None when the room keeps no history or the message is not kept.
         history: Option<HistoryCopy>,
     },
     /// A groupchat that changes the subject to the retained `subject`.
     Subject {
-        real: Arc<str>,
         /// The sender's domain is not a host this server serves.
         remote: bool,
         subject: Arc<str>,
@@ -383,79 +377,56 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     },
     /// A `chat` or `normal` message to the occupant `nick`.
     Private {
-        real: Arc<str>,
         nick: Arc<str>,
         message: RoutedStanza<A>,
     },
-    Info {
-        real: Arc<str>,
-        target: InfoTarget,
-    },
+    Info(InfoTarget),
     /// An IQ request to an occupant.
-    Forward {
-        real: Arc<str>,
-        forward: Forward<A>,
-    },
+    Forward(Forward<A>),
     Undeliverable {
-        real: Arc<str>,
         visit: u64,
     },
     /// A message or presence error whose condition ends the sender's visit.
-    Bounced {
-        real: Arc<str>,
-    },
+    Bounced,
     /// A `muc#admin` set of role items, at least one.
-    Roles {
-        real: Arc<str>,
-        items: Vec<RoleItem>,
-    },
+    Roles(Vec<RoleItem>),
     /// A `muc#admin` request for the occupants that hold `role`.
     RoleList {
-        real: Arc<str>,
         role: Role,
         page: PageRequest,
     },
     /// A `muc#admin` set of affiliation items, at least one.
     Affiliations {
-        real: Arc<str>,
         /// The sender's domain is not a host this server serves.
         remote: bool,
         items: Vec<AffiliationItem>,
     },
     /// A `muc#admin` request for the addresses that hold `affiliation`.
     AffiliationList {
-        real: Arc<str>,
         affiliation: Affiliation,
         page: PageRequest,
     },
     /// A submitted `muc#request` form.
-    Voice {
-        real: Arc<str>,
-        request: VoiceRequest,
-    },
+    Voice(VoiceRequest),
     /// A mediated invitation of at most 16 invitees.
     Invite {
-        real: Arc<str>,
         /// The sender's domain is not a host this server serves.
         remote: bool,
         invites: Vec<Invitation>,
     },
     /// A decline of the invitation that the inviter `to`, a normalized bare JID, sent.
     Decline {
-        real: Arc<str>,
         to: Arc<str>,
         reason: Option<Arc<str>>,
     },
-    /// A `jabber:iq:register` request, whose `real` may be a bare JID.
+    /// A `jabber:iq:register` request.
     Register {
-        real: Arc<str>,
         /// The sender's domain is not a host this server serves.
         remote: bool,
         request: RegisterRequest,
     },
     /// The answer of an owner or admin to a request for membership.
     RegisterDecision {
-        real: Arc<str>,
         /// The sender's domain is not a host this server serves.
         remote: bool,
         decision: Decision,
@@ -469,7 +440,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum OwnerRequest {
     Get,
-    Submit(Submission),
+    /// None when the form cannot be read, or a field asks for a setting that no room provides.
+    Submit(Option<Submission>),
     Cancel,
     /// `alternate` is a normalized address and `reason` at most `MAX_DESTROY_REASON_BYTES` bytes.
     Destroy {
@@ -591,118 +563,69 @@ impl<A: ChunkAllocator> Command<A> {
         });
         let kind = match &self.kind {
             CommandKind::Join {
-                real,
                 nick,
                 presence,
                 password,
                 ..
-            } => {
-                real.len()
-                    + nick.len()
-                    + presence.len()
-                    + password.as_ref().map_or(0, RoomSecret::len)
-            }
-            CommandKind::Presence {
-                real,
-                nick,
-                presence,
-                ..
-            } => real.len() + nick.len() + presence.len(),
-            CommandKind::Leave { real, status } => real.len() + len(status.as_deref()),
-            CommandKind::Groupchat {
-                real,
-                message,
-                history,
-            } => {
-                real.len()
-                    + message.reserved_bytes()
-                    + history.as_ref().map_or(0, |history| history.xml.len())
+            } => nick.len() + presence.len() + password.as_ref().map_or(0, RoomSecret::len),
+            CommandKind::Presence { nick, presence, .. } => nick.len() + presence.len(),
+            CommandKind::Leave { status } => len(status.as_deref()),
+            CommandKind::Groupchat { message, history } => {
+                message.reserved_bytes() + history.as_ref().map_or(0, |history| history.xml.len())
             }
             CommandKind::Subject {
-                real,
-                subject,
-                message,
-                ..
-            } => real.len() + subject.len() + message.reserved_bytes(),
-            CommandKind::Private {
-                real,
-                nick,
-                message,
-            } => real.len() + nick.len() + message.reserved_bytes(),
-            CommandKind::Forward { real, forward } => {
-                real.len() + forward.nick.len() + forward.request.reserved_bytes()
+                subject, message, ..
+            } => subject.len() + message.reserved_bytes(),
+            CommandKind::Private { nick, message } => nick.len() + message.reserved_bytes(),
+            CommandKind::Forward(forward) => forward.nick.len() + forward.request.reserved_bytes(),
+            CommandKind::Owner(OwnerRequest::Submit(Some(submission))) => submission.text_bytes(),
+            CommandKind::Owner(OwnerRequest::Destroy { alternate, reason }) => {
+                len(alternate.as_deref()) + len(reason.as_deref())
             }
-            CommandKind::Owner {
-                real,
-                request: OwnerRequest::Submit(submission),
-                ..
-            } => real.len() + submission.text_bytes(),
-            CommandKind::Owner {
-                real,
-                request: OwnerRequest::Destroy { alternate, reason },
-                ..
-            } => real.len() + len(alternate.as_deref()) + len(reason.as_deref()),
-            CommandKind::Roles { real, items } => {
-                real.len()
-                    + items
-                        .iter()
-                        .map(|item| {
-                            size_of::<RoleItem>() + item.nick.len() + len(item.reason.as_deref())
-                        })
-                        .sum::<usize>()
+            CommandKind::Roles(items) => items
+                .iter()
+                .map(|item| size_of::<RoleItem>() + item.nick.len() + len(item.reason.as_deref()))
+                .sum(),
+            CommandKind::Affiliations { items, .. } => items
+                .iter()
+                .map(|item| {
+                    size_of::<AffiliationItem>()
+                        + item.jid.len()
+                        + len(item.nick.as_ref().and_then(Option::as_deref))
+                        + len(item.reason.as_deref())
+                })
+                .sum(),
+            CommandKind::RoleList { page, .. } | CommandKind::AffiliationList { page, .. } => {
+                page.uid_len()
             }
-            CommandKind::Affiliations { real, items, .. } => {
-                real.len()
-                    + items
-                        .iter()
-                        .map(|item| {
-                            size_of::<AffiliationItem>()
-                                + item.jid.len()
-                                + len(item.nick.as_ref().and_then(Option::as_deref))
-                                + len(item.reason.as_deref())
-                        })
-                        .sum::<usize>()
-            }
-            CommandKind::RoleList { real, page, .. }
-            | CommandKind::AffiliationList { real, page, .. } => real.len() + page.uid_len(),
-            CommandKind::Voice {
-                real,
-                request: VoiceRequest::Decide { nick, jid, .. },
-            }
+            CommandKind::Voice(VoiceRequest::Decide { nick, jid, .. })
             | CommandKind::RegisterDecision {
-                real,
                 decision: Decision { nick, jid, .. },
                 ..
-            } => real.len() + nick.len() + jid.len(),
-            CommandKind::Invite { real, invites, .. } => {
-                real.len()
-                    + invites
-                        .iter()
-                        .map(|invite| {
-                            size_of::<Invitation>()
-                                + invite.to.len()
-                                + len(invite.reason.as_deref())
-                                + len(invite.continues.as_ref().and_then(Option::as_deref))
-                        })
-                        .sum::<usize>()
-            }
-            CommandKind::Decline { real, to, reason } => {
-                real.len() + to.len() + len(reason.as_deref())
-            }
+            } => nick.len() + jid.len(),
+            CommandKind::Invite { invites, .. } => invites
+                .iter()
+                .map(|invite| {
+                    size_of::<Invitation>()
+                        + invite.to.len()
+                        + len(invite.reason.as_deref())
+                        + len(invite.continues.as_ref().and_then(Option::as_deref))
+                })
+                .sum(),
+            CommandKind::Decline { to, reason } => to.len() + len(reason.as_deref()),
             CommandKind::Register {
-                real,
                 request: RegisterRequest::Reserve { nick },
                 ..
-            } => real.len() + nick.len(),
-            CommandKind::Owner { real, .. }
-            | CommandKind::Info { real, .. }
-            | CommandKind::Undeliverable { real, .. }
-            | CommandKind::Bounced { real }
-            | CommandKind::Voice { real, .. }
-            | CommandKind::Register { real, .. } => real.len(),
-            CommandKind::Wake => 0,
+            } => nick.len(),
+            CommandKind::Owner(_)
+            | CommandKind::Info(_)
+            | CommandKind::Undeliverable { .. }
+            | CommandKind::Bounced
+            | CommandKind::Voice(_)
+            | CommandKind::Register { .. }
+            | CommandKind::Wake => 0,
         };
-        COMMAND_BYTES + request + kind
+        COMMAND_BYTES + request + self.real.len() + kind
     }
 }
 
@@ -711,49 +634,22 @@ fn len(text: Option<&str>) -> usize {
 }
 
 impl<A: ChunkAllocator> CommandKind<A> {
-    /// The sender's normalized full JID, empty for a command without a sender.
-    pub(super) fn real(&self) -> &str {
-        match self {
-            Self::Join { real, .. }
-            | Self::Presence { real, .. }
-            | Self::Leave { real, .. }
-            | Self::Owner { real, .. }
-            | Self::Groupchat { real, .. }
-            | Self::Subject { real, .. }
-            | Self::Private { real, .. }
-            | Self::Info { real, .. }
-            | Self::Forward { real, .. }
-            | Self::Undeliverable { real, .. }
-            | Self::Bounced { real }
-            | Self::Roles { real, .. }
-            | Self::RoleList { real, .. }
-            | Self::Affiliations { real, .. }
-            | Self::AffiliationList { real, .. }
-            | Self::Voice { real, .. }
-            | Self::Invite { real, .. }
-            | Self::Decline { real, .. }
-            | Self::Register { real, .. }
-            | Self::RegisterDecision { real, .. } => real,
-            Self::Wake => "",
-        }
-    }
-
     /// The answer for a room that has no registry entry or is in phase `Absent`.
     /// None when the command needs no answer or creates the room.
     pub(super) fn missing_reply(&self) -> Option<Reply> {
         match self {
             Self::Presence { .. } => Some(Reply::NotJoined),
-            Self::Owner { .. }
+            Self::Owner(_)
             | Self::Groupchat { .. }
             | Self::Subject { .. }
             | Self::Private { .. }
-            | Self::Info { .. }
-            | Self::Forward { .. }
-            | Self::Roles { .. }
+            | Self::Info(_)
+            | Self::Forward(_)
+            | Self::Roles(_)
             | Self::RoleList { .. }
             | Self::Affiliations { .. }
             | Self::AffiliationList { .. }
-            | Self::Voice { .. }
+            | Self::Voice(_)
             | Self::Invite { .. }
             | Self::Decline { .. }
             | Self::Register { .. }
@@ -761,7 +657,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
             Self::Join { .. }
             | Self::Leave { .. }
             | Self::Undeliverable { .. }
-            | Self::Bounced { .. }
+            | Self::Bounced
             | Self::Wake => None,
         }
     }
@@ -1203,16 +1099,8 @@ impl Room {
         }
     }
 
-    /// The persistent room that `dormant` kept, open and without visits.
-    pub(super) fn woken(
-        id: &str,
-        dormant: DormantRoom,
-        numbers: Arc<VisitNumbers>,
-        visitors: Arc<Visitors>,
-        pending: Arc<PlMutex<PendingIqs>>,
-        listing: Arc<Listing>,
-        metrics: Arc<MucMetrics>,
-    ) -> Self {
+    /// Opens an absent room with the state that `dormant` kept, without visits.
+    pub(super) fn wake(&mut self, dormant: DormantRoom) {
         let DormantRoom {
             affiliations,
             holder,
@@ -1224,19 +1112,16 @@ impl Room {
             requesters,
             writers,
         } = dormant;
-        Self {
-            phase: Phase::Open,
-            affiliations,
-            holder,
-            config,
-            subject,
-            history,
-            remembered,
-            invitations,
-            requesters,
-            writers,
-            ..Self::new(id, numbers, visitors, pending, listing, metrics)
-        }
+        self.phase = Phase::Open;
+        self.affiliations = affiliations;
+        self.holder = holder;
+        self.config = config;
+        self.subject = subject;
+        self.history = history;
+        self.remembered = remembered;
+        self.invitations = invitations;
+        self.requesters = requesters;
+        self.writers = writers;
     }
 
     pub(super) fn id(&self) -> &str {
@@ -1312,10 +1197,11 @@ impl Room {
     ) -> Outcome<A> {
         let Command {
             mut request,
+            real,
             kind,
             charge,
         } = command;
-        let visit = self.visits.get(kind.real()).map(|visit| visit.number);
+        let visit = self.visits.get(&*real).map(|visit| visit.number);
         let id = request.as_ref().and_then(|request| request.id.as_deref());
         let ctx = Ctx {
             limits,
@@ -1323,97 +1209,80 @@ impl Room {
             wall,
             now,
         };
-        let mut outcome = if self.phase == Phase::Absent
-            && !matches!(kind, CommandKind::Join { .. })
-        {
-            match kind.missing_reply() {
-                Some(reply) => ctx.answer(reply),
-                None => ctx.quiet(),
-            }
-        } else {
-            match kind {
-                CommandKind::Join {
-                    real,
-                    nick,
-                    presence,
-                    remote,
-                    history,
-                    password,
-                } => self.join(
-                    ctx,
-                    real,
-                    nick,
-                    presence,
-                    remote,
-                    &history,
-                    password.as_ref(),
-                ),
-                CommandKind::Presence {
-                    real,
-                    nick,
-                    presence,
-                    usable,
-                } => self.presence(ctx, &real, nick, presence, usable),
-                CommandKind::Leave { real, status } => self.leave(ctx, &real, status),
-                CommandKind::Owner { real, request } => self.owner(ctx, &real, request),
-                CommandKind::Groupchat {
-                    real,
-                    message,
-                    history,
-                } => self.groupchat(ctx, &real, message, history, id, charge),
-                CommandKind::Subject {
-                    real,
-                    remote,
-                    subject,
-                    message,
-                } => self.change_subject(ctx, &real, remote, subject, message, charge),
-                CommandKind::Private {
-                    real,
-                    nick,
-                    message,
-                } => self.private(ctx, &real, &nick, message, charge),
-                CommandKind::Info { real, target } => self.info(ctx, &real, target),
-                CommandKind::Forward { real, forward } => {
-                    self.forward(ctx, real, forward, charge, request.as_mut())
+        let mut outcome =
+            if self.phase == Phase::Absent && !matches!(kind, CommandKind::Join { .. }) {
+                match kind.missing_reply() {
+                    Some(reply) => ctx.answer(reply),
+                    None => ctx.quiet(),
                 }
-                CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
-                CommandKind::Bounced { real } => self.bounced(ctx, &real),
-                CommandKind::Roles { real, items } => self.moderate(ctx, &real, items),
-                CommandKind::RoleList { real, role, page } => {
-                    self.role_list(ctx, &real, role, &page)
-                }
-                CommandKind::Affiliations { real, items, .. } => {
-                    self.change_affiliations(ctx, &real, items)
-                }
-                CommandKind::AffiliationList {
-                    real,
-                    affiliation,
-                    page,
-                } => self.affiliation_list(ctx, &real, affiliation, &page),
-                CommandKind::Voice { real, request } => self.voice(ctx, &real, request),
-                CommandKind::Invite { real, invites, .. } => self.invite(ctx, &real, invites),
-                CommandKind::Decline { real, to, reason } => self.decline(ctx, &real, to, reason),
-                CommandKind::Register {
-                    real,
-                    remote,
-                    request,
-                } => self.register(ctx, &real, remote, &request),
-                CommandKind::RegisterDecision {
-                    real,
-                    decision,
-                    local,
-                    ..
-                } => {
-                    let outcome = self.decide_registration(ctx, &real, &decision, local);
-                    if outcome.output.reply.is_none() {
-                        // The invitation that an approval sends must not carry the ID of the approver's message.
-                        request = None;
+            } else {
+                match kind {
+                    CommandKind::Join {
+                        nick,
+                        presence,
+                        remote,
+                        history,
+                        password,
+                    } => self.join(
+                        ctx,
+                        real,
+                        nick,
+                        presence,
+                        remote,
+                        &history,
+                        password.as_ref(),
+                    ),
+                    CommandKind::Presence {
+                        nick,
+                        presence,
+                        usable,
+                    } => self.presence(ctx, &real, nick, presence, usable),
+                    CommandKind::Leave { status } => self.leave(ctx, &real, status),
+                    CommandKind::Owner(request) => self.owner(ctx, &real, request),
+                    CommandKind::Groupchat { message, history } => {
+                        self.groupchat(ctx, &real, message, history, id, charge)
                     }
-                    outcome
+                    CommandKind::Subject {
+                        remote,
+                        subject,
+                        message,
+                    } => self.change_subject(ctx, &real, remote, subject, message, charge),
+                    CommandKind::Private { nick, message } => {
+                        self.private(ctx, &real, &nick, message, charge)
+                    }
+                    CommandKind::Info(target) => self.info(ctx, &real, target),
+                    CommandKind::Forward(forward) => {
+                        self.forward(ctx, real, forward, charge, request.as_mut())
+                    }
+                    CommandKind::Undeliverable { visit } => self.undeliverable(ctx, &real, visit),
+                    CommandKind::Bounced => self.bounced(ctx, &real),
+                    CommandKind::Roles(items) => self.moderate(ctx, &real, items),
+                    CommandKind::RoleList { role, page } => self.role_list(ctx, &real, role, &page),
+                    CommandKind::Affiliations { items, .. } => {
+                        self.change_affiliations(ctx, &real, items)
+                    }
+                    CommandKind::AffiliationList { affiliation, page } => {
+                        self.affiliation_list(ctx, &real, affiliation, &page)
+                    }
+                    CommandKind::Voice(request) => self.voice(ctx, &real, request),
+                    CommandKind::Invite { invites, .. } => self.invite(ctx, &real, invites),
+                    CommandKind::Decline { to, reason } => self.decline(ctx, &real, to, reason),
+                    CommandKind::Register { remote, request } => {
+                        self.register(ctx, &real, remote, &request)
+                    }
+                    CommandKind::RegisterDecision {
+                        decision, local, ..
+                    } => {
+                        let outcome = self.decide_registration(ctx, &real, &decision, local);
+                        if outcome.output.reply.is_none() {
+                            // The invitation that an approval sends must not carry the ID of the approver's message.
+                            request = None;
+                        }
+                        outcome
+                    }
+                    CommandKind::Wake => ctx.quiet(),
                 }
-                CommandKind::Wake => ctx.quiet(),
-            }
-        };
+            };
         outcome.occupants = self.occupants();
         outcome.output.request = request;
         outcome.output.visit = visit;
@@ -1436,37 +1305,31 @@ impl Room {
         if self.phase == Phase::Absent {
             return None;
         }
+        let real = &*command.real;
         match &command.kind {
-            CommandKind::Owner { real, request } if self.is_owner(bare_jid(real)) => {
-                match request {
-                    OwnerRequest::Submit(submission)
-                        if self.config.persistent || submission.persistent == Some(true) =>
-                    {
-                        let (config, _) = self
-                            .config
-                            .apply(submission, limits, self.may_persist())
-                            .ok()?;
-                        if !config.persistent {
-                            return Some(RoomWrite::Delete);
-                        }
-                        if config == self.config {
-                            return None;
-                        }
-                        let lists = (!self.config.persistent)
-                            .then(|| StoredLists::Replace(self.affiliations.rows().collect()));
-                        self.record(&config, self.subject.as_deref(), lists)
+            CommandKind::Owner(request) if self.is_owner(bare_jid(real)) => match request {
+                OwnerRequest::Submit(Some(submission))
+                    if self.config.persistent || submission.persistent == Some(true) =>
+                {
+                    let (config, _) = self
+                        .config
+                        .apply(submission, limits, self.may_persist())
+                        .ok()?;
+                    if !config.persistent {
+                        return Some(RoomWrite::Delete);
                     }
-                    OwnerRequest::Destroy { .. } if self.config.persistent => {
-                        Some(RoomWrite::Delete)
+                    if config == self.config {
+                        return None;
                     }
-                    _ => None,
+                    let lists = (!self.config.persistent)
+                        .then(|| StoredLists::Replace(self.affiliations.rows().collect()));
+                    self.record(&config, self.subject.as_deref(), lists)
                 }
-            }
+                OwnerRequest::Destroy { .. } if self.config.persistent => Some(RoomWrite::Delete),
+                _ => None,
+            },
             CommandKind::Subject {
-                real,
-                remote,
-                subject,
-                ..
+                remote, subject, ..
             } if self.config.persistent => {
                 let changer = self.subject_changer(real, *remote, now).ok()?;
                 let subject = Subject {
@@ -1476,26 +1339,19 @@ impl Room {
                 };
                 self.record(&self.config, Some(&subject), None)
             }
-            CommandKind::Affiliations { real, items, .. } if self.config.persistent => {
+            CommandKind::Affiliations { items, .. } if self.config.persistent => {
                 self.accepted_write(real, items, limits)
             }
-            CommandKind::Register {
-                real,
-                remote,
-                request,
-            } if self.config.persistent => {
+            CommandKind::Register { remote, request } if self.config.persistent => {
                 self.registration_write(real, *remote, request, limits, now)
             }
             CommandKind::RegisterDecision {
-                real,
-                decision,
-                local,
-                ..
+                decision, local, ..
             } if self.config.persistent => {
                 let member = self.approved_member(real, decision, *local).ok()?;
                 self.accepted_write(real, std::slice::from_ref(&member), limits)
             }
-            CommandKind::Invite { real, invites, .. }
+            CommandKind::Invite { invites, .. }
                 if self.config.persistent && granted >= invites.len() =>
             {
                 let members = self.invitation_check(real, invites, limits, now).ok()?;
@@ -1570,10 +1426,7 @@ impl Room {
         Output {
             reply: Some(reply),
             refused: None,
-            visit: self
-                .visits
-                .get(command.kind.real())
-                .map(|visit| visit.number),
+            visit: self.visits.get(&*command.real).map(|visit| visit.number),
             request: command.request,
             event: None,
             invited: None,
@@ -2073,7 +1926,8 @@ impl Room {
                     limits,
                 })
             }
-            OwnerRequest::Submit(submission) => self.configure(ctx, &submission),
+            OwnerRequest::Submit(Some(submission)) => self.configure(ctx, &submission),
+            OwnerRequest::Submit(None) => ctx.answer(Reply::NotAcceptable),
             OwnerRequest::Cancel if self.phase == Phase::Locked => {
                 self.destroy(ctx, Change::Cancelled, None, None)
             }
@@ -2419,10 +2273,10 @@ impl Room {
         command: &Command<A>,
         now: Instant,
     ) {
-        if let CommandKind::Subject { real, remote, .. }
-        | CommandKind::Register { real, remote, .. } = &command.kind
+        if let CommandKind::Subject { remote, .. } | CommandKind::Register { remote, .. } =
+            &command.kind
         {
-            self.note_write(real, *remote, now);
+            self.note_write(&command.real, *remote, now);
         }
     }
 

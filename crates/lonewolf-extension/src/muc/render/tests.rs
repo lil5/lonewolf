@@ -111,13 +111,9 @@ impl Rig {
     fn sources(
         &mut self,
         request: Option<Request>,
-        kind: CommandKind<G>,
+        command: Command<G>,
     ) -> Vec<Box<dyn Source<G>>> {
-        let command = Command {
-            request,
-            kind,
-            charge: None,
-        };
+        let command = Command { request, ..command };
         let (wall, now) = (self.sender.wall_now(), self.sender.now());
         let granted = self
             .room
@@ -128,17 +124,17 @@ impl Rig {
         sources
     }
 
-    fn run(&mut self, request: Option<Request>, kind: CommandKind<G>) -> Vec<Out> {
-        drain(self.sources(request, kind))
+    fn run(&mut self, request: Option<Request>, command: Command<G>) -> Vec<Out> {
+        drain(self.sources(request, command))
     }
 
     fn run_stanzas(
         &mut self,
         request: Option<Request>,
-        kind: CommandKind<G>,
+        command: Command<G>,
     ) -> Vec<RoutedStanza<G>> {
         let mut stanzas = Vec::new();
-        for mut source in self.sources(request, kind) {
+        for mut source in self.sources(request, command) {
             while let Some(item) = source.next(&HashSet::new()) {
                 stanzas.push(item.unwrap().stanza);
             }
@@ -150,14 +146,16 @@ impl Rig {
         let request = request(real, Some(nick), RequestKind::Presence { echo_muc: true });
         self.run(
             Some(request),
-            CommandKind::Join {
-                history: HistoryRequest::default(),
-                real: real.into(),
-                nick: nick.into(),
-                presence: presence.into(),
-                remote: false,
-                password: None,
-            },
+            command(
+                real,
+                CommandKind::Join {
+                    history: HistoryRequest::default(),
+                    nick: nick.into(),
+                    presence: presence.into(),
+                    remote: false,
+                    password: None,
+                },
+            ),
         )
     }
 
@@ -169,14 +167,16 @@ impl Rig {
         let request = request(real, Some(nick), RequestKind::Presence { echo_muc: true });
         self.run(
             Some(request),
-            CommandKind::Join {
-                real: real.into(),
-                nick: nick.into(),
-                presence: "".into(),
-                remote: false,
-                history,
-                password: None,
-            },
+            command(
+                real,
+                CommandKind::Join {
+                    nick: nick.into(),
+                    presence: "".into(),
+                    remote: false,
+                    history,
+                    password: None,
+                },
+            ),
         )
     }
 
@@ -196,77 +196,90 @@ impl Rig {
         };
         self.run(
             Some(request),
-            CommandKind::Groupchat {
-                real: real.into(),
-                message,
-                history,
-            },
+            command(real, CommandKind::Groupchat { message, history }),
         )
     }
 
     fn owner(&mut self, real: &str, request: OwnerRequest) -> Vec<Out> {
-        let kind = CommandKind::Owner {
-            real: real.into(),
-            request,
-        };
-        self.run(Some(self::request(real, None, RequestKind::Iq)), kind)
+        let command = command(real, CommandKind::Owner(request));
+        self.run(Some(self::request(real, None, RequestKind::Iq)), command)
     }
 
     fn unlock(&mut self, real: &str) -> Vec<Out> {
-        self.owner(real, OwnerRequest::Submit(Submission::default()))
+        self.owner(real, OwnerRequest::Submit(Some(Submission::default())))
     }
 
     fn update(&mut self, real: &str, nick: &str, presence: &str) -> Vec<Out> {
         let request = request(real, Some(nick), RequestKind::Presence { echo_muc: false });
         self.run(
             Some(request),
-            CommandKind::Presence {
-                real: real.into(),
-                nick: nick.into(),
-                presence: presence.into(),
-                usable: true,
-            },
+            command(
+                real,
+                CommandKind::Presence {
+                    nick: nick.into(),
+                    presence: presence.into(),
+                    usable: true,
+                },
+            ),
         )
     }
 
     fn change_subject(&mut self, real: &str, subject: &str) -> Vec<Out> {
-        let kind = CommandKind::Subject {
-            real: real.into(),
-            remote: false,
-            subject: subject.into(),
-            message: stanza(
-                StanzaType::Message(MessageType::Groupchat),
-                real,
-                ROOM,
-                Some("lh2bs617"),
-                &[el("subject", "jabber:client").text("Fire Burn and Cauldron Bubble!")],
-            ),
-        };
-        self.run(Some(request(real, None, RequestKind::Message)), kind)
+        let command = command(
+            real,
+            CommandKind::Subject {
+                remote: false,
+                subject: subject.into(),
+                message: stanza(
+                    StanzaType::Message(MessageType::Groupchat),
+                    real,
+                    ROOM,
+                    Some("lh2bs617"),
+                    &[el("subject", "jabber:client").text("Fire Burn and Cauldron Bubble!")],
+                ),
+            },
+        );
+        self.run(Some(request(real, None, RequestKind::Message)), command)
     }
 
     fn private(&mut self, real: &str, nick: &str, message: RoutedStanza<G>) -> Vec<Out> {
-        let kind = CommandKind::Private {
-            real: real.into(),
-            nick: nick.into(),
-            message,
-        };
-        self.run(Some(request(real, Some(nick), RequestKind::Message)), kind)
+        let command = command(
+            real,
+            CommandKind::Private {
+                nick: nick.into(),
+                message,
+            },
+        );
+        self.run(
+            Some(request(real, Some(nick), RequestKind::Message)),
+            command,
+        )
     }
 
     fn leave(&mut self, real: &str, status: Option<&str>) -> Vec<Out> {
-        let kind = CommandKind::Leave {
-            real: real.into(),
-            status: status.map(Into::into),
-        };
+        let command = command(
+            real,
+            CommandKind::Leave {
+                status: status.map(Into::into),
+            },
+        );
         self.run(
             Some(request(
                 real,
                 None,
                 RequestKind::Presence { echo_muc: false },
             )),
-            kind,
+            command,
         )
+    }
+}
+
+fn command(real: &str, kind: CommandKind<G>) -> Command<G> {
+    Command {
+        request: None,
+        real: real.into(),
+        kind,
+        charge: None,
     }
 }
 
@@ -397,10 +410,10 @@ fn visitor_presence_carries_the_visitor_role() {
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             moderated: Some(true),
             ..Submission::default()
-        }),
+        })),
     );
     let out = rig.join(BOB, "bob");
     assert_eq!(
@@ -447,10 +460,10 @@ fn visitor_presence_carries_the_visitor_role() {
 }
 
 fn whois(whois: Whois) -> OwnerRequest {
-    OwnerRequest::Submit(Submission {
+    OwnerRequest::Submit(Some(Submission {
         whois: Some(whois),
         ..Submission::default()
-    })
+    }))
 }
 
 fn room_with_bob(rig: &mut Rig, setting: Whois) {
@@ -631,7 +644,7 @@ fn notice_carries_172_and_104_when_both_changed() {
         ),
     ];
     for (submission, codes) in submissions {
-        let out = rig.owner(ALICE, OwnerRequest::Submit(submission));
+        let out = rig.owner(ALICE, OwnerRequest::Submit(Some(submission)));
         let xml: Vec<&str> = out.iter().map(|out| out.xml.as_str()).collect();
         assert_eq!(
             xml,
@@ -745,7 +758,7 @@ fn room_info_features_follow_the_configuration() {
             "muc_unmoderated",
         ),
     ] {
-        rig.owner(ALICE, OwnerRequest::Submit(submission));
+        rig.owner(ALICE, OwnerRequest::Submit(Some(submission)));
         assert_eq!(
             features(&info(&mut rig)),
             expected(listing, security, anonymity, moderation)
@@ -753,10 +766,10 @@ fn room_info_features_follow_the_configuration() {
     }
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             name: Some("A \"Dark\" Cave".into()),
             ..Submission::default()
-        }),
+        })),
     );
     assert_eq!(
         identity(&info(&mut rig)),
@@ -767,10 +780,7 @@ fn room_info_features_follow_the_configuration() {
 fn room_info(rig: &mut Rig, real: &str) -> String {
     let out = rig.run(
         Some(request(real, None, RequestKind::Iq)),
-        CommandKind::Info {
-            real: real.into(),
-            target: InfoTarget::Room,
-        },
+        command(real, CommandKind::Info(InfoTarget::Room)),
     );
     assert_eq!(out.len(), 1);
     out[0].xml.clone()
@@ -802,7 +812,7 @@ fn room_info_form_omits_empty_values_and_private_data() {
     rig.change_subject(ALICE, STORED_SUBJECT);
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             name: Some("A Dark Cave".into()),
             description: Some("The place for all good witches!".into()),
             lang: Some("en".into()),
@@ -812,7 +822,7 @@ fn room_info_form_omits_empty_values_and_private_data() {
             secret: RoomSecret::new("cauldronburn"),
             whois: Some(Whois::Anyone),
             ..Submission::default()
-        }),
+        })),
     );
     let xml = room_info(&mut rig, BOB);
     let fields = format!(
@@ -836,12 +846,12 @@ fn room_info_form_omits_empty_values_and_private_data() {
 
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             description: Some("".into()),
             lang: Some("".into()),
             public: Some(false),
             ..Submission::default()
-        }),
+        })),
     );
     let xml = room_info(&mut rig, BOB);
     assert!(
@@ -856,19 +866,16 @@ fn room_items_stay_empty() {
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             public: Some(true),
             whois: Some(Whois::Anyone),
             ..Submission::default()
-        }),
+        })),
     );
     rig.join(BOB, "bob");
     let out = rig.run(
         Some(request(BOB, None, RequestKind::Iq)),
-        CommandKind::Info {
-            real: BOB.into(),
-            target: InfoTarget::RoomItems,
-        },
+        command(BOB, CommandKind::Info(InfoTarget::RoomItems)),
     );
     let xml: Vec<&str> = out.iter().map(|out| out.xml.as_str()).collect();
     assert_eq!(
@@ -1201,10 +1208,7 @@ fn joiner_source_is_declared_single_recipient_and_broadcasts_are_not() {
 
     let replied = rig.run(
         Some(request(ALICE, None, RequestKind::Iq)),
-        CommandKind::Info {
-            real: ALICE.into(),
-            target: InfoTarget::Room,
-        },
+        command(ALICE, CommandKind::Info(InfoTarget::Room)),
     );
     assert_eq!(flags(&replied, ALICE), [true], "a reply has one recipient");
 }
@@ -1241,14 +1245,16 @@ fn a_broadcast_yields_nothing_for_a_gone_visit() {
         Some("m1"),
         &[el("body", "jabber:client").text("Harpier cries")],
     );
-    let kind = CommandKind::Groupchat {
-        history: None,
-        real: ALICE.into(),
-        message,
-    };
+    let command = command(
+        ALICE,
+        CommandKind::Groupchat {
+            history: None,
+            message,
+        },
+    );
     let gone = HashSet::from([bob_visit]);
     let mut recipients = Vec::new();
-    for mut source in rig.sources(Some(request(ALICE, None, RequestKind::Message)), kind) {
+    for mut source in rig.sources(Some(request(ALICE, None, RequestKind::Message)), command) {
         while let Some(item) = source.next(&gone) {
             recipients.push(item.unwrap().recipient.to_string());
         }
@@ -1276,11 +1282,13 @@ fn stanzas_are_tagged_with_the_recipients_visit_number() {
     );
     let out = rig.run(
         Some(request(ALICE, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            history: None,
-            real: ALICE.into(),
-            message,
-        },
+        command(
+            ALICE,
+            CommandKind::Groupchat {
+                history: None,
+                message,
+            },
+        ),
     );
     let recipients: Vec<(&str, u64)> = out.iter().map(|out| (out.to.as_str(), out.visit)).collect();
     assert_eq!(recipients, [(ALICE, alice_visit), (BOB, bob_visit)]);
@@ -1320,15 +1328,15 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
     );
     let occupant_iq = rig.run(
         Some(request(ALICE, Some("ghost"), RequestKind::Iq)),
-        CommandKind::Forward {
-            real: ALICE.into(),
-            forward: Forward {
+        command(
+            ALICE,
+            CommandKind::Forward(Forward {
                 nick: "ghost".into(),
                 id: ForwardId::new(1),
                 bare: false,
                 request: iq,
-            },
-        },
+            }),
+        ),
     );
     assert_eq!(occupant_iq[0].from, occupant("ghost"));
     assert_eq!(occupant_iq[0].to, ALICE);
@@ -1343,17 +1351,19 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
 
     let message = rig.run(
         Some(request(BOB, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            history: None,
-            real: BOB.into(),
-            message: stanza(
-                StanzaType::Message(MessageType::Groupchat),
-                BOB,
-                ROOM,
-                None,
-                &[el("body", "jabber:client").text("x")],
-            ),
-        },
+        command(
+            BOB,
+            CommandKind::Groupchat {
+                history: None,
+                message: stanza(
+                    StanzaType::Message(MessageType::Groupchat),
+                    BOB,
+                    ROOM,
+                    None,
+                    &[el("body", "jabber:client").text("x")],
+                ),
+            },
+        ),
     );
     assert_eq!(message[0].from, ROOM);
     assert_eq!(message[0].to, BOB);
@@ -1388,10 +1398,7 @@ fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
     seen.extend(rig.join_with(BOB, "bob", RETAINED));
     seen.extend(rig.run(
         Some(request(BOB, None, RequestKind::Iq)),
-        CommandKind::Info {
-            real: BOB.into(),
-            target: InfoTarget::Room,
-        },
+        command(BOB, CommandKind::Info(InfoTarget::Room)),
     ));
     seen.extend(rig.leave(CAROL, Some("brb")));
     seen.extend(rig.leave(BOB, None));
@@ -2036,7 +2043,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
 
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             name: Some("A Dark Cave".into()),
             description: Some("The place for all \"good\" witches & <hags>".into()),
             lang: Some("en".into()),
@@ -2051,7 +2058,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             moderated: Some(true),
             membersonly: Some(true),
             ..Submission::default()
-        }),
+        })),
     );
     let get = rig.owner(ALICE, OwnerRequest::Get);
     assert_eq!(
@@ -2085,7 +2092,7 @@ fn room_secret_is_shown_to_the_owner_and_redacted_in_debug_output() {
         ..Submission::default()
     };
     assert!(!format!("{submission:?}").contains("cauldronburn"));
-    let request = OwnerRequest::Submit(submission);
+    let request = OwnerRequest::Submit(Some(submission));
     assert!(!format!("{request:?}").contains("cauldronburn"));
     rig.owner(ALICE, request);
 
@@ -2126,7 +2133,7 @@ fn change_notice_follows_the_owners_result_and_a_no_op_sends_only_the_result() {
         allowpm: Some(AllowPm::Nobody),
         ..Submission::default()
     };
-    let changed = rig.owner(ALICE, OwnerRequest::Submit(changes.clone()));
+    let changed = rig.owner(ALICE, OwnerRequest::Submit(Some(changes.clone())));
     let notice = |to: &str| {
         format!(
             "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><status code=\"104\"/></x></message>"
@@ -2146,7 +2153,7 @@ fn change_notice_follows_the_owners_result_and_a_no_op_sends_only_the_result() {
     assert!(changed.iter().all(|out| out.from == ROOM));
     assert!(!changed[1].declared, "the notice is a broadcast");
 
-    let unchanged = rig.owner(ALICE, OwnerRequest::Submit(changes));
+    let unchanged = rig.owner(ALICE, OwnerRequest::Submit(Some(changes)));
     assert_eq!(unchanged.len(), 1);
     assert!(unchanged[0].xml.ends_with("type=\"result\"/>"));
 }
@@ -2206,11 +2213,13 @@ fn reflection_strips_room_impersonating_children() {
     );
     let out = rig.run(
         Some(request(ALICE, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            history: None,
-            real: ALICE.into(),
-            message,
-        },
+        command(
+            ALICE,
+            CommandKind::Groupchat {
+                history: None,
+                message,
+            },
+        ),
     );
     assert_eq!(out.len(), 2);
     let stamp = "stamp=\"2002-09-10T23:08:25Z\"";
@@ -2251,10 +2260,12 @@ fn retained_and_leave_languages_are_kept() {
     with_lang.lang = Some("fr".into());
     let out = rig.run(
         Some(with_lang),
-        CommandKind::Leave {
-            real: BOB.into(),
-            status: Some("Au revoir".into()),
-        },
+        command(
+            BOB,
+            CommandKind::Leave {
+                status: Some("Au revoir".into()),
+            },
+        ),
     );
     for out in &out {
         assert!(
@@ -2292,11 +2303,13 @@ fn a_message_with_tens_of_thousands_of_children_reflects_correctly_to_every_reci
     );
     let out = rig.run(
         Some(request(ALICE, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            history: None,
-            real: ALICE.into(),
-            message,
-        },
+        command(
+            ALICE,
+            CommandKind::Groupchat {
+                history: None,
+                message,
+            },
+        ),
     );
     assert_eq!(out.len(), 4);
     for out in out {
@@ -2337,11 +2350,13 @@ fn claims_are_stripped_from_a_server_namespace_message_too() {
     );
     let out = rig.run(
         Some(request(remote, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            history: None,
-            real: remote.into(),
-            message,
-        },
+        command(
+            remote,
+            CommandKind::Groupchat {
+                history: None,
+                message,
+            },
+        ),
     );
     assert_eq!(out.len(), 3);
     for out in out {
@@ -2385,11 +2400,13 @@ fn reflect_crowded(
     );
     rig.run_stanzas(
         Some(request(from, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            history: None,
-            real: from.into(),
-            message,
-        },
+        command(
+            from,
+            CommandKind::Groupchat {
+                history: None,
+                message,
+            },
+        ),
     )
 }
 
@@ -2427,14 +2444,16 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
             Some("heath"),
             RequestKind::Presence { echo_muc: true },
         )),
-        CommandKind::Join {
-            history: HistoryRequest::default(),
-            real: remote.into(),
-            nick: "heath".into(),
-            presence: retained.as_str().into(),
-            remote: true,
-            password: None,
-        },
+        command(
+            remote,
+            CommandKind::Join {
+                history: HistoryRequest::default(),
+                nick: "heath".into(),
+                presence: retained.as_str().into(),
+                remote: true,
+                password: None,
+            },
+        ),
     );
     assert_eq!(rendered.len(), 4);
 }
@@ -2455,11 +2474,13 @@ fn each_rendered_stanza_answers_in_full_for_its_own_arena() {
     );
     let reflected = rig.run_stanzas(
         Some(request(ALICE, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            history: None,
-            real: ALICE.into(),
-            message,
-        },
+        command(
+            ALICE,
+            CommandKind::Groupchat {
+                history: None,
+                message,
+            },
+        ),
     );
     assert_eq!(reflected.len(), 3);
     for stanza in &reflected {
@@ -2770,18 +2791,20 @@ fn private_message_refusals_come_from_the_addressed_occupant_jid() {
     }
 }
 
-fn roles(real: &str, items: &[(&str, Option<Role>, &str)]) -> CommandKind<G> {
-    CommandKind::Roles {
-        real: real.into(),
-        items: items
-            .iter()
-            .map(|(nick, role, reason)| RoleItem {
-                nick: (*nick).into(),
-                role: *role,
-                reason: Some((*reason).into()),
-            })
-            .collect(),
-    }
+fn roles(real: &str, items: &[(&str, Option<Role>, &str)]) -> Command<G> {
+    command(
+        real,
+        CommandKind::Roles(
+            items
+                .iter()
+                .map(|(nick, role, reason)| RoleItem {
+                    nick: (*nick).into(),
+                    role: *role,
+                    reason: Some((*reason).into()),
+                })
+                .collect(),
+        ),
+    )
 }
 
 fn moderated_item(affiliation: &str, role: &str, jid: Option<&str>, reason: &str) -> String {
@@ -2866,14 +2889,14 @@ fn role_set_skips_recipients_already_gone() {
 
     let gone = HashSet::from([bob_visit, carol_visit]);
     let mut recipients = Vec::new();
-    let kind = roles(
+    let command = roles(
         ALICE,
         &[
             ("bob", None, "Avaunt"),
             ("dave", Some(Role::Moderator), "Worthy"),
         ],
     );
-    for mut source in rig.sources(Some(request(ALICE, None, RequestKind::Iq)), kind) {
+    for mut source in rig.sources(Some(request(ALICE, None, RequestKind::Iq)), command) {
         while let Some(item) = source.next(&gone) {
             recipients.push(item.unwrap().recipient.to_string());
         }
@@ -2900,11 +2923,8 @@ fn refused_role_item_is_echoed_without_its_reason() {
     );
 }
 
-fn ask_voice(real: &str) -> CommandKind<G> {
-    CommandKind::Voice {
-        real: real.into(),
-        request: VoiceRequest::Ask,
-    }
+fn ask_voice(real: &str) -> Command<G> {
+    command(real, CommandKind::Voice(VoiceRequest::Ask))
 }
 
 fn approval(to: &str, nick: &str, real: &str) -> String {
@@ -2917,10 +2937,10 @@ fn moderated_room_with_bob_and_carol(rig: &mut Rig) {
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             moderated: Some(true),
             ..Submission::default()
-        }),
+        })),
     );
     rig.join(BOB, "bob");
     rig.join(CAROL, "carol");
@@ -2970,12 +2990,14 @@ fn voice_approval_skips_moderators_already_gone() {
     assert_eq!(recipients, [ALICE]);
 }
 
-fn ask_registration(real: &str, nick: &str) -> CommandKind<G> {
-    CommandKind::Register {
-        real: real.into(),
-        remote: false,
-        request: RegisterRequest::Reserve { nick: nick.into() },
-    }
+fn ask_registration(real: &str, nick: &str) -> Command<G> {
+    command(
+        real,
+        CommandKind::Register {
+            remote: false,
+            request: RegisterRequest::Reserve { nick: nick.into() },
+        },
+    )
 }
 
 fn registration_approval(to: &str, nick: &str, requester: &str) -> String {
@@ -3042,23 +3064,25 @@ fn the_invitation_of_an_approved_user_names_the_approver_without_the_id_of_the_a
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             membersonly: Some(true),
             ..Submission::default()
-        }),
+        })),
     );
     let out = rig.run(
         Some(request(ALICE, None, RequestKind::Message)),
-        CommandKind::RegisterDecision {
-            real: ALICE.into(),
-            remote: false,
-            decision: Decision {
-                jid: "carol@localhost".into(),
-                nick: "thirdwitch".into(),
-                allow: true,
+        command(
+            ALICE,
+            CommandKind::RegisterDecision {
+                remote: false,
+                decision: Decision {
+                    jid: "carol@localhost".into(),
+                    nick: "thirdwitch".into(),
+                    allow: true,
+                },
+                local: true,
             },
-            local: true,
-        },
+        ),
     );
     assert_eq!(
         sent(&out),
@@ -3081,14 +3105,14 @@ fn approved_voice_request_reaches_every_occupant_with_the_moderator_as_actor() {
         ask_voice(BOB),
     );
 
-    let decision = CommandKind::Voice {
-        real: ALICE.into(),
-        request: VoiceRequest::Decide {
+    let decision = command(
+        ALICE,
+        CommandKind::Voice(VoiceRequest::Decide {
             nick: "bob".into(),
             jid: BOB.into(),
             allow: true,
-        },
-    };
+        }),
+    );
     let out = rig.run(Some(request(ALICE, None, RequestKind::Message)), decision);
     let granted = |to, jid, extra| {
         presence(
@@ -3115,21 +3139,23 @@ fn approved_voice_request_reaches_every_occupant_with_the_moderator_as_actor() {
     assert_eq!(sent, expected);
 }
 
-fn affiliations(real: &str, items: &[(&str, Option<Affiliation>, Option<&str>)]) -> CommandKind<G> {
-    CommandKind::Affiliations {
-        real: real.into(),
-        remote: false,
-        items: items
-            .iter()
-            .map(|(jid, affiliation, reason)| AffiliationItem {
-                jid: (*jid).into(),
-                affiliation: *affiliation,
-                nick: None,
-                reason: reason.map(Into::into),
-                local: true,
-            })
-            .collect(),
-    }
+fn affiliations(real: &str, items: &[(&str, Option<Affiliation>, Option<&str>)]) -> Command<G> {
+    command(
+        real,
+        CommandKind::Affiliations {
+            remote: false,
+            items: items
+                .iter()
+                .map(|(jid, affiliation, reason)| AffiliationItem {
+                    jid: (*jid).into(),
+                    affiliation: *affiliation,
+                    nick: None,
+                    reason: reason.map(Into::into),
+                    local: true,
+                })
+                .collect(),
+        },
+    )
 }
 
 #[test]
@@ -3240,15 +3266,19 @@ fn affiliation_list_shows_bare_addresses_and_kept_reasons_only() {
             ],
         ),
     );
-    let list = |affiliation, paged| CommandKind::AffiliationList {
-        real: ALICE.into(),
-        affiliation,
-        page: PageRequest {
-            paged,
-            max: if paged { 1 } else { 256 },
-            position: PagePosition::Start,
-            budget: 10_000,
-        },
+    let list = |affiliation, paged| {
+        command(
+            ALICE,
+            CommandKind::AffiliationList {
+                affiliation,
+                page: PageRequest {
+                    paged,
+                    max: if paged { 1 } else { 256 },
+                    position: PagePosition::Start,
+                    budget: 10_000,
+                },
+            },
+        )
     };
     let result = |content: &str| {
         let query = if content.is_empty() {
@@ -3287,10 +3317,10 @@ fn affiliation_list_shows_bare_addresses_and_kept_reasons_only() {
 }
 
 fn members_only(membersonly: bool) -> OwnerRequest {
-    OwnerRequest::Submit(Submission {
+    OwnerRequest::Submit(Some(Submission {
         membersonly: Some(membersonly),
         ..Submission::default()
-    })
+    }))
 }
 
 fn iq_result(to: &str) -> String {
@@ -3479,11 +3509,13 @@ fn invitee(to: &str, reason: Option<&str>, continues: Option<Option<&str>>) -> I
 fn invite(rig: &mut Rig, real: &str, invites: Vec<Invitation>) -> Vec<Out> {
     rig.run(
         Some(request(real, None, RequestKind::Message)),
-        CommandKind::Invite {
-            real: real.into(),
-            remote: false,
-            invites,
-        },
+        command(
+            real,
+            CommandKind::Invite {
+                remote: false,
+                invites,
+            },
+        ),
     )
 }
 
@@ -3544,11 +3576,11 @@ fn a_protected_room_adds_its_password_to_each_invitation() {
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             password_protected: Some(true),
             secret: RoomSecret::new("cauldronburn"),
             ..Submission::default()
-        }),
+        })),
     );
     let out = invite(
         &mut rig,
@@ -3587,11 +3619,13 @@ fn a_decline_goes_from_the_room_to_the_inviters_bare_jid() {
             None,
             RequestKind::Message,
         )),
-        CommandKind::Decline {
-            real: "hecate@shakespeare.lit/broom".into(),
-            to: "alice@localhost".into(),
-            reason: Some("Sorry, too busy right now.".into()),
-        },
+        command(
+            "hecate@shakespeare.lit/broom",
+            CommandKind::Decline {
+                to: "alice@localhost".into(),
+                reason: Some("Sorry, too busy right now.".into()),
+            },
+        ),
     );
     assert_eq!(
         sent(&out),
@@ -3608,24 +3642,25 @@ fn a_decline_goes_from_the_room_to_the_inviters_bare_jid() {
 
 #[test]
 fn only_the_answer_to_a_sender_outside_the_room_is_not_joined() {
-    let update = |real: &str, nick: &str| CommandKind::Presence {
-        real: real.into(),
-        nick: nick.into(),
-        presence: "".into(),
-        usable: true,
+    let update = |real: &str, nick: &str| {
+        command(
+            real,
+            CommandKind::Presence {
+                nick: nick.into(),
+                presence: "".into(),
+                usable: true,
+            },
+        )
     };
-    for (recipient, kind, expected) in [
+    for (recipient, command, expected) in [
         (CAROL, update(CAROL, "carol"), true),
         (BOB, update(BOB, "oldhag"), false),
         (
             BOB,
-            CommandKind::Leave {
-                real: BOB.into(),
-                status: None,
-            },
+            command(BOB, CommandKind::Leave { status: None }),
             false,
         ),
-        (BOB, CommandKind::Bounced { real: BOB.into() }, false),
+        (BOB, command(BOB, CommandKind::Bounced), false),
         (BOB, roles(ALICE, &[("bob", None, "Avaunt")]), false),
         (
             BOB,
@@ -3646,7 +3681,7 @@ fn only_the_answer_to_a_sender_outside_the_room_is_not_joined() {
             Some("carol"),
             RequestKind::Presence { echo_muc: false },
         );
-        let stanzas = rig.run_stanzas(Some(request), kind);
+        let stanzas = rig.run_stanzas(Some(request), command);
         let answer = stanzas
             .iter()
             .find(|stanza| describe(stanza).0 == recipient)

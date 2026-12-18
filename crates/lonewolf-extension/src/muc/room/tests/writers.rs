@@ -16,7 +16,7 @@ use crate::muc::room::writers::{
     MAX_RECENT_MANAGER_BYTES, MAX_RECENT_MANAGERS, MAX_RECENT_WRITER_BYTES, MAX_RECENT_WRITERS,
     OWN_WRITE_INTERVAL, Place, Writers,
 };
-use crate::muc::room::{Affiliation, Command, CommandKind, Event, Reply, bare_jid};
+use crate::muc::room::{Affiliation, Command, Event, Reply, bare_jid};
 
 const BOB_BARE: &str = "bob@localhost";
 const CAROL_BARE: &str = "carol@localhost";
@@ -32,13 +32,8 @@ const REGISTERED: (Option<Reply>, bool) = (Some(Reply::Done), true);
 const SUBJECT_SET: (Option<Reply>, bool) = (None, true);
 const REFUSED: (Option<Reply>, bool) = (Some(Reply::ResourceConstraint), false);
 
-/// Applies `kind` and returns its reply, with whether the actor would store a write for it first.
-fn applied(rig: &mut Rig, kind: CommandKind<A>) -> (Option<Reply>, bool) {
-    let command = Command {
-        request: None,
-        kind,
-        charge: None,
-    };
+/// Applies `command` and returns its reply, with whether the actor would store a write for it first.
+fn applied(rig: &mut Rig, command: Command<A>) -> (Option<Reply>, bool) {
     let writes = rig
         .room
         .pending_write(&command, &rig.limits, 0, rig.wall, rig.now)
@@ -59,8 +54,8 @@ fn joined_changer(rig: &mut Rig, real: &str, nick: &str) -> (Option<Reply>, bool
     applied(rig, change_subject(real, TOIL))
 }
 
-fn sent(world: &World, kind: CommandKind<A>) -> (Option<Reply>, Vec<Stored>) {
-    world.send(kind).unwrap();
+fn sent(world: &World, command: Command<A>) -> (Option<Reply>, Vec<Stored>) {
+    world.send(command).unwrap();
     world.step();
     (world.outputs()[0].reply.clone(), world.store.take())
 }
@@ -91,12 +86,12 @@ fn a_member_who_registers_again_within_the_interval_is_refused_and_nothing_is_st
         sent(&world, reserve(BOB, "thirdwitch")),
         (Some(Reply::Done), member_row(BOB_BARE, Some("thirdwitch")))
     );
-    for kind in [
+    for command in [
         reserve(BOB, "hag"),
         release(BOB),
         reserve("bob@localhost/phone", "hag"),
     ] {
-        assert_eq!(sent(&world, kind), refused);
+        assert_eq!(sent(&world, command), refused);
     }
     assert_eq!(
         sent(&world, ask(BOB)),
@@ -168,13 +163,16 @@ fn a_change_that_could_not_be_stored_starts_the_interval_too() {
     world.store.take();
 
     world.store.failing.store(true, Ordering::Relaxed);
-    for kind in [reserve(BOB, "thirdwitch"), change_subject(ALICE, TOIL)] {
-        assert_eq!(sent(&world, kind), (Some(Reply::StorageFailed), Vec::new()));
+    for command in [reserve(BOB, "thirdwitch"), change_subject(ALICE, TOIL)] {
+        assert_eq!(
+            sent(&world, command),
+            (Some(Reply::StorageFailed), Vec::new())
+        );
     }
     world.store.failing.store(false, Ordering::Relaxed);
-    for kind in [reserve(BOB, "thirdwitch"), change_subject(ALICE, TOIL)] {
+    for command in [reserve(BOB, "thirdwitch"), change_subject(ALICE, TOIL)] {
         assert_eq!(
-            sent(&world, kind),
+            sent(&world, command),
             (Some(Reply::ResourceConstraint), Vec::new())
         );
     }
@@ -354,14 +352,14 @@ fn changes_that_store_nothing_are_not_limited_and_start_no_interval() {
         vec![grant(BOB_BARE, MEMBER), named(CAROL_BARE, MEMBER, "crone")],
     ));
     rig.apply(join(DAVE, "dave"));
-    for (kind, reply) in [
+    for (command, reply) in [
         (ask(BOB), Reply::RegistrationForm),
         (release(BOB), Reply::RegistrationRequired),
         (reserve(BOB, "crone"), Reply::Conflict),
         (reserve(CAROL, "crone"), Reply::Done),
         (change_subject(DAVE, TOIL), Reply::Forbidden),
     ] {
-        assert_eq!(applied(&mut rig, kind), (Some(reply), false));
+        assert_eq!(applied(&mut rig, command), (Some(reply), false));
     }
     assert!(rig.room.writers.held().is_empty());
     for (real, nick) in [(BOB, "thirdwitch"), (CAROL, "hag")] {
