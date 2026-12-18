@@ -24,6 +24,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod visitors;
+mod writers;
 
 pub(super) use affiliations::{AFFILIATION_BYTES_PER_ENTRY, MAX_RESERVED_NICK_BYTES};
 use affiliations::{Affiliations, Holder};
@@ -53,6 +54,9 @@ pub(super) use senders::InvitationSenders;
 pub(super) use store::{RoomStore, StoredLists, StoredRooms};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
+#[cfg(test)]
+pub(super) use writers::OWN_WRITE_INTERVAL;
+use writers::{Place, Writers};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -181,12 +185,14 @@ pub(super) struct DormantRoom {
     /// Kept because a user can ask an empty room for a membership, and a table that started anew each time would tell
     /// from its refusals that the room is empty.
     requesters: Requesters,
+    /// Kept because a user can register with an empty room, which would otherwise forget each write at once.
+    writers: Writers,
 }
 
 impl DormantRoom {
-    /// Removes the affiliation, remembered role, remembered invitations and recent registration request of `account`,
-    /// the bare JID of a deleted local account, and moves the room to the first remaining owner when the account holds
-    /// it.
+    /// Removes the affiliation, remembered role, remembered invitations, recent registration request and recent write
+    /// of `account`, the bare JID of a deleted local account, and moves the room to the first remaining owner when the
+    /// account holds it.
     fn forget(&mut self, account: &str) {
         self.affiliations.forget(account);
         self.holder
@@ -194,6 +200,7 @@ impl DormantRoom {
         self.remembered.forget(account);
         self.invitations.forget(account);
         self.requesters.forget(account);
+        self.writers.forget(account);
     }
 
     /// Whether the deleted local account `account` is the only owner.
@@ -202,8 +209,8 @@ impl DormantRoom {
     }
 
     /// A stored room with its owners, its holder and the stored entries of its lists, which a limit lowered since does
-    /// not cut, without history, remembered roles, invitations or registration requests. Its owners are local accounts,
-    /// because only those may own a persistent room.
+    /// not cut, without history, remembered roles, invitations, registration requests or recent writes. Its owners are
+    /// local accounts, because only those may own a persistent room.
     pub(super) fn restored(record: RoomRecord, lists: Vec<StoredAffiliation>) -> Self {
         let mut affiliations = Affiliations::default();
         for owner in record.owners {
@@ -229,6 +236,7 @@ impl DormantRoom {
             remembered: RememberedRoles::default(),
             invitations: Invitations::default(),
             requesters: Requesters::default(),
+            writers: Writers::default(),
         }
     }
 
@@ -289,6 +297,7 @@ pub(super) struct Room {
     remembered: RememberedRoles,
     invitations: Invitations,
     requesters: Requesters,
+    writers: Writers,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
@@ -367,6 +376,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     /// A groupchat that changes the subject to the retained `subject`.
     Subject {
         real: Arc<str>,
+        /// The sender's domain is not a host this server serves.
+        remote: bool,
         subject: Arc<str>,
         message: RoutedStanza<A>,
     },
@@ -438,6 +449,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     /// A `jabber:iq:register` request, whose `real` may be a bare JID.
     Register {
         real: Arc<str>,
+        /// The sender's domain is not a host this server serves.
+        remote: bool,
         request: RegisterRequest,
     },
     /// The answer of an owner or admin to a request for membership.
@@ -609,6 +622,7 @@ impl<A: ChunkAllocator> Command<A> {
                 real,
                 subject,
                 message,
+                ..
             } => real.len() + subject.len() + message.reserved_bytes(),
             CommandKind::Private {
                 real,
@@ -678,6 +692,7 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Register {
                 real,
                 request: RegisterRequest::Reserve { nick },
+                ..
             } => real.len() + nick.len(),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
@@ -1179,6 +1194,7 @@ impl Room {
             remembered: RememberedRoles::default(),
             invitations: Invitations::default(),
             requesters: Requesters::default(),
+            writers: Writers::default(),
             numbers,
             visitors,
             pending,
@@ -1206,6 +1222,7 @@ impl Room {
             remembered,
             invitations,
             requesters,
+            writers,
         } = dormant;
         Self {
             phase: Phase::Open,
@@ -1217,6 +1234,7 @@ impl Room {
             remembered,
             invitations,
             requesters,
+            writers,
             ..Self::new(id, numbers, visitors, pending, listing, metrics)
         }
     }
@@ -1229,13 +1247,14 @@ impl Room {
         self.visits.is_empty()
     }
 
-    /// Moves out what a persistent room without visits keeps, which leaves the room absent but still listed.
+    /// Moves out what a persistent room without visits keeps at `now`, which leaves the room absent but still listed.
     /// None for any other room.
-    pub(super) fn take_dormant(&mut self) -> Option<DormantRoom> {
+    pub(super) fn take_dormant(&mut self, now: Instant) -> Option<DormantRoom> {
         if !self.config.persistent || !self.visits.is_empty() || self.owner_jid().is_none() {
             return None;
         }
         self.phase = Phase::Absent;
+        self.writers.expire(now);
         Some(DormantRoom {
             affiliations: std::mem::take(&mut self.affiliations),
             holder: std::mem::take(&mut self.holder),
@@ -1245,6 +1264,7 @@ impl Room {
             remembered: std::mem::take(&mut self.remembered),
             invitations: std::mem::take(&mut self.invitations),
             requesters: std::mem::take(&mut self.requesters),
+            writers: std::mem::take(&mut self.writers),
         })
     }
 
@@ -1343,9 +1363,10 @@ impl Room {
                 } => self.groupchat(ctx, &real, message, history, id, charge),
                 CommandKind::Subject {
                     real,
+                    remote,
                     subject,
                     message,
-                } => self.change_subject(ctx, &real, subject, message, charge),
+                } => self.change_subject(ctx, &real, remote, subject, message, charge),
                 CommandKind::Private {
                     real,
                     nick,
@@ -1372,7 +1393,11 @@ impl Room {
                 CommandKind::Voice { real, request } => self.voice(ctx, &real, request),
                 CommandKind::Invite { real, invites, .. } => self.invite(ctx, &real, invites),
                 CommandKind::Decline { real, to, reason } => self.decline(ctx, &real, to, reason),
-                CommandKind::Register { real, request } => self.register(ctx, &real, &request),
+                CommandKind::Register {
+                    real,
+                    remote,
+                    request,
+                } => self.register(ctx, &real, remote, &request),
                 CommandKind::RegisterDecision {
                     real,
                     decision,
@@ -1437,8 +1462,13 @@ impl Room {
                     _ => None,
                 }
             }
-            CommandKind::Subject { real, subject, .. } if self.config.persistent => {
-                let changer = self.subject_changer(real).ok()?;
+            CommandKind::Subject {
+                real,
+                remote,
+                subject,
+                ..
+            } if self.config.persistent => {
+                let changer = self.subject_changer(real, *remote, now).ok()?;
                 let subject = Subject {
                     xml: Arc::clone(subject),
                     nick: Arc::clone(&changer.nick),
@@ -1449,8 +1479,12 @@ impl Room {
             CommandKind::Affiliations { real, items, .. } if self.config.persistent => {
                 self.accepted_write(real, items, limits)
             }
-            CommandKind::Register { real, request } if self.config.persistent => {
-                self.registration_write(real, request, limits)
+            CommandKind::Register {
+                real,
+                remote,
+                request,
+            } if self.config.persistent => {
+                self.registration_write(real, *remote, request, limits, now)
             }
             CommandKind::RegisterDecision {
                 real,
@@ -1918,6 +1952,7 @@ impl Room {
         self.remembered.clear();
         self.invitations = Invitations::default();
         self.requesters = Requesters::default();
+        self.writers = Writers::default();
     }
 
     fn presence<A: ChunkAllocator>(
@@ -2298,14 +2333,16 @@ impl Room {
         &mut self,
         ctx: Ctx<'_>,
         real: &str,
+        remote: bool,
         subject: Arc<str>,
         message: RoutedStanza<A>,
         charge: Option<Charge>,
     ) -> Outcome<A> {
-        let nick = match self.subject_changer(real) {
+        let nick = match self.subject_changer(real, remote, ctx.now) {
             Ok(changer) => Arc::clone(&changer.nick),
             Err(reply) => return ctx.answer(reply),
         };
+        self.note_write(real, remote, ctx.now);
         self.subject = Some(Arc::new(Subject {
             xml: subject,
             nick: Arc::clone(&nick),
@@ -2322,12 +2359,13 @@ impl Room {
         )
     }
 
-    /// The occupant `real` when it may change the subject of the open room, otherwise the refusal.
+    /// The occupant `real`, from another server when `remote`, when it may change the subject of the open room at
+    /// `now`, otherwise the refusal.
     #[expect(
         clippy::result_large_err,
         reason = "Only the configuration reply is large, and this returns refusals."
     )]
-    fn subject_changer(&self, real: &str) -> Result<&Member, Reply> {
+    fn subject_changer(&self, real: &str, remote: bool, now: Instant) -> Result<&Member, Reply> {
         if self.phase != Phase::Open {
             return Err(Reply::ItemNotFound);
         }
@@ -2341,7 +2379,51 @@ impl Room {
         if !allowed {
             return Err(Reply::Forbidden);
         }
+        if !self.may_write(real, remote, now) {
+            return Err(Reply::ResourceConstraint);
+        }
         Ok(changer)
+    }
+
+    /// Whether the room takes a change of the subject or of its own reserved nickname from `real` at `now`. Only a
+    /// persistent room limits them, because only there each one is a storage write.
+    fn may_write(&self, real: &str, remote: bool, now: Instant) -> bool {
+        let bare = bare_jid(real);
+        !self.config.persistent || self.writers.admits(bare, self.place_of(bare, remote), now)
+    }
+
+    /// Starts the interval of `real` for an accepted change of the subject or of its own reserved nickname.
+    fn note_write(&mut self, real: &str, remote: bool, now: Instant) {
+        if self.config.persistent {
+            let bare = bare_jid(real);
+            self.writers.note(bare, self.place_of(bare, remote), now);
+        }
+    }
+
+    /// The places that a write of `bare` takes. Only an entry of its own makes a user an owner or admin, because a
+    /// domain can only be banned.
+    fn place_of(&self, bare: &str, remote: bool) -> Place {
+        if administers(self.affiliations.own(bare)) {
+            Place::Managing
+        } else if remote {
+            Place::Remote
+        } else {
+            Place::Local
+        }
+    }
+
+    /// Starts the interval of the sender of `command` when the room could not store its change of the subject or of
+    /// its own reserved nickname, so that a failed write costs the same as a stored one.
+    pub(super) fn note_failed_write<A: ChunkAllocator>(
+        &mut self,
+        command: &Command<A>,
+        now: Instant,
+    ) {
+        if let CommandKind::Subject { real, remote, .. }
+        | CommandKind::Register { real, remote, .. } = &command.kind
+        {
+            self.note_write(real, *remote, now);
+        }
     }
 
     /// Checks occupancy before the nick, so that a sender outside the room cannot learn which nicks exist.

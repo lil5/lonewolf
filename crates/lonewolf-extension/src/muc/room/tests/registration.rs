@@ -6,13 +6,14 @@ use std::sync::atomic::Ordering;
 use super::affiliations::{ban, grant, set};
 use super::nicknames::{done, named, nick_of, open, persistent_world, row};
 use super::{
-    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, join, leave,
-    persistence, record_owner, submit, unlock, was_admitted,
+    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, is_remote,
+    join, leave, persistence, record_owner, submit, unlock, was_admitted,
 };
 use crate::muc::metrics::RegistrationOutcome;
 use crate::muc::register::RegisterRequest;
 use crate::muc::room::budget::COMMAND_BYTES;
 use crate::muc::room::rows::Listed;
+use crate::muc::room::writers::OWN_WRITE_INTERVAL;
 use crate::muc::room::{
     AFFILIATION_BYTES_PER_ENTRY, Affiliation, AffiliationItem, Command, CommandKind,
     MAX_OWNER_BYTES, MAX_RESERVED_NICK_BYTES, Reply, StoredLists,
@@ -30,19 +31,20 @@ const MEMBER: Option<Affiliation> = Some(Affiliation::Member);
 fn register(real: &str, request: RegisterRequest) -> CommandKind<A> {
     CommandKind::Register {
         real: real.into(),
+        remote: is_remote(real),
         request,
     }
 }
 
-fn ask(real: &str) -> CommandKind<A> {
+pub(super) fn ask(real: &str) -> CommandKind<A> {
     register(real, RegisterRequest::Requirements)
 }
 
-fn reserve(real: &str, nick: &str) -> CommandKind<A> {
+pub(super) fn reserve(real: &str, nick: &str) -> CommandKind<A> {
     register(real, RegisterRequest::Reserve { nick: nick.into() })
 }
 
-fn release(real: &str) -> CommandKind<A> {
+pub(super) fn release(real: &str) -> CommandKind<A> {
     register(real, RegisterRequest::Release)
 }
 
@@ -205,6 +207,7 @@ fn a_persistent_room_stores_a_registration_before_it_answers() {
         vec![Stored::Affiliations(ROOM.into(), rows, Vec::new())]
     };
     let register = |request, reply: Reply| {
+        world.sender.advance(OWN_WRITE_INTERVAL);
         world.send(request).unwrap();
         world.step();
         assert_eq!(world.outputs()[0].reply, Some(reply));
@@ -247,6 +250,7 @@ fn a_registration_that_could_not_be_stored_changes_nothing() {
     done(&world, vec![named(BOB_BARE, MEMBER, "thirdwitch")]);
     world.store.failing.store(true, Ordering::Relaxed);
     for request in [reserve(BOB, "hag"), release(BOB), reserve(ALICE, "hag")] {
+        world.sender.advance(OWN_WRITE_INTERVAL);
         world.send(request).unwrap();
         world.step();
         assert_eq!(world.outputs()[0].reply, Some(Reply::StorageFailed));
