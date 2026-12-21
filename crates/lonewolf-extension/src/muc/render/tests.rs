@@ -152,6 +152,7 @@ impl Rig {
                     history: HistoryRequest::default(),
                     nick: nick.into(),
                     presence: presence.into(),
+                    priority: 0,
                     remote: false,
                     password: None,
                 },
@@ -172,6 +173,7 @@ impl Rig {
                 CommandKind::Join {
                     nick: nick.into(),
                     presence: "".into(),
+                    priority: 0,
                     remote: false,
                     history,
                     password: None,
@@ -218,6 +220,7 @@ impl Rig {
                 CommandKind::Presence {
                     nick: nick.into(),
                     presence: presence.into(),
+                    priority: 0,
                     usable: true,
                 },
             ),
@@ -677,6 +680,7 @@ fn room_info_features_follow_the_configuration() {
         [
             "http://jabber.org/protocol/muc",
             "http://jabber.org/protocol/muc#register",
+            "http://jabber.org/protocol/muc#self-ping-optimization",
             "http://jabber.org/protocol/muc#stable_id",
             "http://jabber.org/protocol/rsm",
             "jabber:iq:register",
@@ -1007,6 +1011,7 @@ fn own_presence_lists_every_code_that_applies() {
                             affiliation: None,
                             role: Role::Participant,
                             presence: "".into(),
+                            shown: true,
                         },
                         visit: 2,
                     },
@@ -1339,6 +1344,7 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
                 nick: "ghost".into(),
                 id: ForwardId::new(1),
                 bare: false,
+                ping: false,
                 request: iq,
             }),
         ),
@@ -1434,6 +1440,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
         affiliation: None,
         role: Role::Participant,
         presence: "".into(),
+        shown: true,
     };
     let bob = member("bob", BOB);
     let carol = member("carol", CAROL);
@@ -1472,6 +1479,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             failed: false,
             targets: targets(&[(CAROL, 2)]),
             whois: Whois::Moderators,
+            remaining: None,
         },
         Event::Departed {
             leaver: occupant_of(&bob, 1),
@@ -1481,19 +1489,27 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             failed: false,
             targets: targets(&[(CAROL, 2)]),
             whois: Whois::Moderators,
+            remaining: None,
         },
         Event::Resynced {
             history: Vec::new(),
             joiner: occupant_of(&carol, 2),
             members: Arc::new(vec![bob.clone(), carol.clone()]),
             subject: subject.clone(),
-            update: Some(targets(&[(BOB, 1), (CAROL, 2)])),
+            update: Some(Publicised {
+                shown: Some(occupant_of(&carol, 2)),
+                own: Vec::new(),
+                skip: Some(2),
+                targets: targets(&[(BOB, 1), (CAROL, 2)]),
+            }),
             whois: Whois::Moderators,
         },
-        Event::Updated {
-            occupant: occupant_of(&carol, 2),
+        Event::Updated(Publicised {
+            shown: Some(occupant_of(&carol, 2)),
+            own: vec![occupant_of(&carol, 2)],
+            skip: None,
             targets: targets(&[(BOB, 1), (CAROL, 2)]),
-        },
+        }),
         Event::Renamed {
             history: Vec::new(),
             old: "witch".into(),
@@ -1533,6 +1549,87 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
         assert!(!out.is_empty());
         for out in out {
             assert!(!out.xml.contains("jid="), "{}", out.xml);
+        }
+    }
+}
+
+#[test]
+fn each_session_of_an_occupant_gets_its_own_presence_whatever_the_order_of_the_sessions() {
+    const BOB_DESK: &str = "bob@localhost/desk";
+    const BOB_TABLET: &str = "bob@localhost/tablet";
+    let sender = sender();
+    let session = |real: &str, visit, shown| Occupant {
+        member: Member {
+            nick: "bob".into(),
+            real: real.into(),
+            affiliation: None,
+            role: Role::Participant,
+            presence: "".into(),
+            shown,
+        },
+        visit,
+    };
+    let targets: Targets = Arc::new(
+        [(ALICE, 1), (BOB_TABLET, 2), (BOB, 3), (BOB_DESK, 4)]
+            .into_iter()
+            .map(|(real, visit)| Target {
+                real: real.into(),
+                visit,
+                sees_jids: false,
+            })
+            .collect(),
+    );
+    let sessions = [
+        session(BOB_DESK, 4, false),
+        session(BOB, 3, true),
+        session(BOB_TABLET, 2, false),
+    ];
+    let events = [
+        Event::Updated(Publicised {
+            shown: Some(session(BOB, 3, true)),
+            own: sessions.to_vec(),
+            skip: None,
+            targets: Arc::clone(&targets),
+        }),
+        Event::Moderated {
+            kicked: Vec::new(),
+            regraded: sessions
+                .iter()
+                .map(|occupant| Regrade {
+                    occupant: occupant.clone(),
+                    reason: None,
+                })
+                .collect(),
+            actor: None,
+            targets,
+            whois: Whois::Moderators,
+        },
+    ];
+    for event in events {
+        let mut sources = Vec::new();
+        Renderer.sources(
+            &ROOM.into(),
+            &sender,
+            Output {
+                reply: None,
+                refused: None,
+                request: None,
+                visit: None,
+                event: Some(event),
+                invited: None,
+                lapsed: None,
+            },
+            &mut sources,
+        );
+        let out = drain(sources);
+        assert_eq!(out.len(), 4);
+        for out in out {
+            assert_eq!(
+                out.xml.contains("<status code=\"110\"/>"),
+                out.to != ALICE,
+                "{}",
+                out.xml
+            );
         }
     }
 }
@@ -2455,6 +2552,7 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
                 history: HistoryRequest::default(),
                 nick: "heath".into(),
                 presence: retained.as_str().into(),
+                priority: 0,
                 remote: true,
                 password: None,
             },
@@ -2721,7 +2819,10 @@ fn private_message_is_delivered_from_the_senders_occupant_jid_with_one_muc_user_
     let out = rig.private(CAROL, "bob", message);
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!((out[0].to.as_str(), out[0].visit), (BOB, bob));
-    assert!(out[0].declared, "a private message has one recipient");
+    assert!(
+        !out[0].declared,
+        "a private message goes to every session of its occupant"
+    );
     assert_eq!(
         out[0].xml,
         format!(
@@ -3653,6 +3754,7 @@ fn only_the_answer_to_a_sender_outside_the_room_is_not_joined() {
             CommandKind::Presence {
                 nick: nick.into(),
                 presence: "".into(),
+                priority: 0,
                 usable: true,
             },
         )

@@ -368,6 +368,15 @@ fn request_id<R: ArenaRead>(
     }
 }
 
+/// What an IQ request to an occupant asks for, where the room treats it apart.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Asks {
+    /// A vCard, which the occupant's server answers for its account.
+    Account,
+    Ping,
+    Session,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum RoomRefusal {
     TooLarge,
@@ -688,11 +697,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let mut build = outbound.arena().map_err(internal)?;
         let mut scratch = outbound.arena().map_err(internal)?;
         let retained = presence::retain(view, &mut build, &mut scratch).await?;
+        let priority = presence::priority(view).map_err(internal)?;
         let kind = if has_muc {
             let remote = !outbound.is_local_host(domain_of(&request.real));
             CommandKind::Join {
                 nick,
                 presence: retained,
+                priority,
                 remote,
                 history: presence::history_request(view).map_err(internal)?,
                 password: presence::password(view).map_err(internal)?,
@@ -701,6 +712,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             CommandKind::Presence {
                 nick,
                 presence: retained,
+                priority,
                 usable,
             }
         };
@@ -730,10 +742,12 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             .ok_or(StanzaErrorCondition::BadRequest)?
             .map_err(internal)?;
         if let Some(nick) = nick {
-            let bare = kind == IqType::Get
-                && child.name() == "vCard"
-                && child.namespace() == crate::vcard::NAMESPACE;
-            return self.forward(view, room, &nick, real, id, bare).await;
+            let asks = match (kind, child.name(), child.namespace()) {
+                (IqType::Get, "vCard", crate::vcard::NAMESPACE) => Asks::Account,
+                (IqType::Get, "ping", crate::ping::NAMESPACE) => Asks::Ping,
+                _ => Asks::Session,
+            };
+            return self.forward(view, room, &nick, real, id, asks).await;
         }
         let namespace = child.namespace();
         if (namespace == OWNER_NAMESPACE || namespace == ADMIN_NAMESPACE) && !full {
@@ -811,7 +825,6 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
     }
 
     /// Queues a bounded copy of an IQ request to the occupant `nick`, whatever its payload.
-    /// `bare` sends it to the occupant's bare JID, which its server answers.
     async fn forward<R: ArenaRead>(
         &self,
         view: &StanzaRef<'_, R>,
@@ -819,7 +832,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         nick: &Nick<'_>,
         real: Arc<str>,
         id: Option<Box<str>>,
-        bare: bool,
+        asks: Asks,
     ) -> Result<(), RoomRefusal> {
         let arena = self
             .context
@@ -838,7 +851,8 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let forward = Forward {
             nick,
             id: ForwardId::random().map_err(internal)?,
-            bare,
+            bare: asks == Asks::Account,
+            ping: asks == Asks::Ping,
             request: copy,
         };
         let command = CommandKind::Forward(forward);

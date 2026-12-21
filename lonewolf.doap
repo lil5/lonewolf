@@ -131,7 +131,7 @@
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.35.6</xmpp:version>
         <xmpp:since>0.4.0</xmpp:since>
-        <xmpp:note xml:lang="en">Users of this server and of other servers can create, configure and join rooms, with roles, affiliations, passwords, history, private messages, invitations and nickname registration. Users on external component domains cannot join, and a room that a user of another server created or owns cannot be made persistent. https://github.com/lonewolf-im/lonewolf/blob/main/docs/STANDARDS.md describes the limits and the differences from the specification.</xmpp:note>
+        <xmpp:note xml:lang="en">Local and remote users can create, configure and join rooms, with roles, affiliations, passwords, history, private messages, invitations and nickname registration. Users on external component domains cannot join, and a room that a remote user created or owns cannot be made persistent. https://github.com/lonewolf-im/lonewolf/blob/main/docs/STANDARDS.md describes the limits and the differences from the specification. Shared nicknames for several sessions of one user are not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -284,6 +284,14 @@
         <xmpp:version>1.1.0</xmpp:version>
         <xmpp:since>0.3.0</xmpp:since>
         <xmpp:note xml:lang="en">Outbound federation discovers STARTTLS and direct TLS together through SRV records, or uses explicit routes. Dedicated direct-TLS client listeners select configured hosts through SNI; direct-TLS federation listeners also accept registered services with covering certificates.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0410.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:version>1.1.0</xmpp:version>
+        <xmpp:note xml:lang="en">Rooms answer a ping that a session sends to its own nickname, and advertise it. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
