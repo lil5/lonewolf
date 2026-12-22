@@ -21,7 +21,7 @@ use crate::muc::room::{
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
 };
-use crate::muc::{Limits, is_not_joined};
+use crate::muc::{Limits, is_about_another, is_not_joined};
 use crate::tests::declarations;
 
 use lonewolf_util::arena::ArenaConfig;
@@ -1866,7 +1866,7 @@ fn join_under_another_nick_changes_the_nick_then_resynchronizes() {
 }
 
 #[test]
-fn session_that_joins_its_users_other_occupant_gets_303_and_the_others_see_its_old_nick_leave() {
+fn session_that_joins_its_users_other_occupant_sees_it_leave_and_alone_gets_303() {
     const BOB_DESK: &str = "bob@localhost/desk";
     const BOB_TABLET: &str = "bob@localhost/tablet";
     let mut rig = Rig::new();
@@ -1880,9 +1880,9 @@ fn session_that_joins_its_users_other_occupant_gets_303_and_the_others_see_its_o
     let out = rig.update(BOB_DESK, "bob", "");
     let (desk, bob) = (occupant("desk"), occupant("bob"));
     let self_code = "<status code=\"110\"/>";
-    let left = |to: &str, jid: Option<&str>| {
+    let left = |from: &str, to: &str, jid: Option<&str>| {
         presence(
-            &desk,
+            from,
             to,
             " type=\"unavailable\"",
             &item("none", "none", jid),
@@ -1906,16 +1906,54 @@ fn session_that_joins_its_users_other_occupant_gets_303_and_the_others_see_its_o
     assert_eq!(
         sent,
         [
-            (ALICE, left(ALICE, Some(BOB_DESK))),
-            (BOB, left(BOB, None)),
+            (BOB_DESK, left(&bob, BOB_DESK, None)),
+            (ALICE, left(&desk, ALICE, Some(BOB_DESK))),
+            (BOB, left(&desk, BOB, None)),
             (BOB_DESK, renamed),
-            (BOB_TABLET, left(BOB_TABLET, None)),
-            (CAROL, left(CAROL, None)),
+            (BOB_TABLET, left(&desk, BOB_TABLET, None)),
+            (CAROL, left(&desk, CAROL, None)),
             (BOB_DESK, joined(BOB_DESK, None, self_code)),
             (ALICE, joined(ALICE, Some(BOB), "")),
             (BOB, joined(BOB, None, self_code)),
             (BOB_TABLET, joined(BOB_TABLET, None, "")),
             (CAROL, joined(CAROL, None, "")),
+        ]
+    );
+}
+
+#[test]
+fn mover_that_sees_real_jids_gets_the_jid_of_the_session_its_users_other_occupant_showed() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(ALICE_PHONE, "phone");
+
+    let out = rig.update(ALICE_PHONE, "alice", "");
+    let self_code = "<status code=\"110\"/>";
+    assert_eq!(
+        to(&out, ALICE_PHONE),
+        [
+            presence(
+                &occupant("alice"),
+                ALICE_PHONE,
+                " type=\"unavailable\"",
+                &item("owner", "none", Some(ALICE)),
+                "",
+            ),
+            presence(
+                &occupant("phone"),
+                ALICE_PHONE,
+                " type=\"unavailable\"",
+                &renamed_item("owner", "moderator", Some(ALICE_PHONE), "alice"),
+                &format!("<status code=\"303\"/>{self_code}"),
+            ),
+            presence(
+                &occupant("alice"),
+                ALICE_PHONE,
+                "",
+                &item("owner", "moderator", Some(ALICE_PHONE)),
+                self_code,
+            ),
         ]
     );
 }
@@ -3856,5 +3894,47 @@ fn only_the_answer_to_a_sender_outside_the_room_is_not_joined() {
             "{xml}"
         );
         assert_eq!(is_not_joined(&view).unwrap(), expected, "{xml}");
+    }
+}
+
+#[test]
+fn only_an_unavailable_that_ends_or_renames_the_recipients_own_visit_is_not_about_another() {
+    let update = command(
+        BOB,
+        CommandKind::Presence {
+            nick: "oldhag".into(),
+            presence: "".into(),
+            priority: 0,
+            usable: true,
+        },
+    );
+    let ban = affiliations(
+        ALICE,
+        &[("bob@localhost", Some(Affiliation::Outcast), None)],
+    );
+    for command in [
+        command(BOB, CommandKind::Leave { status: None }),
+        command(BOB, CommandKind::Bounced),
+        update,
+        roles(ALICE, &[("bob", None, "Avaunt")]),
+        ban,
+        command(ALICE, CommandKind::Owner(members_only(true))),
+    ] {
+        let mut rig = Rig::new();
+        rig.join(ALICE, "alice");
+        rig.unlock(ALICE);
+        rig.join(BOB, "bob");
+
+        let mut told = Vec::new();
+        for stanza in rig.run_stanzas(None, command) {
+            let view = stanza.resolve().unwrap();
+            if view.stanza_type() == StanzaType::Presence(PresenceType::Unavailable) {
+                let (to, _, xml) = describe(&stanza);
+                assert_eq!(is_about_another(&view).unwrap(), to != BOB, "{xml}");
+                told.push(to);
+            }
+        }
+        told.sort_unstable();
+        assert_eq!(told, [ALICE, BOB]);
     }
 }
