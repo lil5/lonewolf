@@ -26,6 +26,4 @@ jobs:
         with:
           push: true
           platforms: linux/arm64,linux/amd64
-          tags:
-            - lil5/lonewolf:latest
-            - lil5/lonewolf:${{ github.ref }}
+          tags: lil5/lonewolf:latest,lil5/lonewolf:${{ github.ref }}
