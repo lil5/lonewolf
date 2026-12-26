@@ -38,5 +38,5 @@ EXPOSE 5280
 EXPOSE 5222
 EXPOSE 5269
 
-CMD ./lonewolf --config ./lonewolf.toml
+CMD rm -r /app/run/*; ./lonewolf --config ./lonewolf.toml
 
